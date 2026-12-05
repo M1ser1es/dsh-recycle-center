@@ -210,6 +210,12 @@ DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目
 
 ## 安装与卸载
 
+从 npm 安装（版本可控、有 registry 缓存）：
+
+```bash
+dsh plugin add @m1ser1es/dsh-recyclebin
+```
+
 从 GitHub 安装（DSH 会用 pnpm 按 Git 规格拉取，版本会被固定到提交）：
 
 ```bash
@@ -228,7 +234,7 @@ dsh plugin add ./dsh-recyclebin
 卸载前建议先把回收站里的对话恢复，否则它们留在 Windows 回收站里，DSH 界面上看不到：
 
 ```bash
-dsh plugin remove dsh-recyclebin
+dsh plugin remove @m1ser1es/dsh-recyclebin
 ```
 
 ## 反馈与开发
