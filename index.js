@@ -1,5 +1,5 @@
 /**
- * dsh-recyclebin —— 宿主半。
+ * dsh-recycle-center —— 宿主半。
  *
  * 三件事，对应三条规则：
  *
@@ -32,7 +32,7 @@ import { callBin } from './lib/bin.js'
 import { attachmentIdsOfEvents, normalizeAttachmentId, parseLogEvents, readLogFile } from './lib/logtext.js'
 import { isSafeSessionId, isInside } from './lib/safety.js'
 
-export const name = 'dsh-recyclebin'
+export const name = 'dsh-recycle-center'
 
 /** 只要 Web 服务器；其余服务用 ctx.get 取，取不到就明确拒绝而不是猜。 */
 export const inject = ['webServer']
@@ -1715,7 +1715,7 @@ export function apply(ctx) {
     sendJson(res, 200, {
       ok: true,
       plugin: name,
-      version: '0.4.1',
+      version: '0.4.2',
       home,
       homeResolved: resolvedHome !== null,
       homeHasSessions: existsSync(join(home, 'sessions')),

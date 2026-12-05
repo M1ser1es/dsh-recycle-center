@@ -1,4 +1,4 @@
-# dsh-recyclebin
+# dsh-recycle-center
 
 在 DeepSeek Harness 的会话「⋯」菜单里加一行红色的 **「删除会话」**（就在「归档会话」下面）：删掉的会话连同它的索引文件和附件一起进 **Windows 回收站**，7 天内可以在 DSH 里一键恢复。
 

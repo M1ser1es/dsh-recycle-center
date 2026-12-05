@@ -1,6 +1,6 @@
 {
   "name": "dsh-recycle-center",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "type": "module",
   "description": "把 DSH 会话删进 Windows 回收站，7 天内可在 DSH 内恢复",
   "license": "MIT",
