@@ -1,0 +1,11 @@
+# 统一换行符：仓库内一律 LF，避免 Windows 上反复出现
+# 「LF will be replaced by CRLF」告警，也避免别人拉下来全是改动。
+* text=auto eol=lf
+
+# 二进制文件不做任何转换
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.gif binary
+*.zst binary
+*.zstd binary

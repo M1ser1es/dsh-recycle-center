@@ -1065,7 +1065,7 @@ async function restoreSession(ctx, sid) {
       continue
     }
     // 回收站里记的是「原位置」的长路径。如果记录里存的是 8.3 短名
-    // （比如 C:\Users\M1SER4~1\…），直接拿 dirname 去比会对不上，
+    // （比如 C:\Users\Name~1\…），直接拿 dirname 去比会对不上，
     // 所以先把父目录解析成长路径再作为匹配依据。
     const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
     const result = await callBin('restore', { name: basename(path), location: parent })
