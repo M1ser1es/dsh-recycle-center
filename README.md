@@ -218,6 +218,49 @@ dsh plugin add ./dsh-recyclebin
 dsh plugin remove dsh-recyclebin
 ```
 
+## 反馈与开发
+
+**只接受 issue，不接受 PR。** 这个插件的开发方向和代码由维护者单独负责，
+所有改动都由维护者自己实现并测试；但欢迎用 issue 报问题、提建议。
+
+### 提 issue 请附上
+
+- DSH 版本（插件页或「关于」里能看到）
+- Windows 版本
+- 复现步骤：点了什么、期望发生什么、实际发生了什么
+- 删除 / 恢复相关的，附上侧边栏「回收站」里看到的现象
+- 有报错就贴**报错原文**，不要只贴截图
+
+### 本地开发
+
+如果想自己改一版试试：
+
+```bash
+git clone https://github.com/M1ser1es/dsh-recyclebin.git
+dsh plugin add ./dsh-recyclebin
+```
+
+改完**重启 DSH** 才生效。`client.js` 只负责界面，`index.js` 是宿主半
+（文件操作都在这里），改它必须重启。
+
+提交前至少跑一遍：
+
+```bash
+node --check index.js
+node --check client.js
+```
+
+再实际删一个不重要的会话，确认能恢复。
+
+### 这个插件的红线
+
+下面几条是设计底线，任何改动都不能破坏：
+
+- 删除**必须**经过 Windows 回收站，不提供"永久删除"
+- 不清空回收站、不绕过回收站 API 直接删文件
+- 不引入第三方运行时依赖，不做任何网络请求
+- 用户没有明确确认时，不动任何文件
+
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。
