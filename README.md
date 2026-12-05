@@ -219,13 +219,13 @@ dsh plugin --profile desktop add dsh-recycle-center
 从 GitHub 安装（DSH 会用 pnpm 按 Git 规格拉取，版本会被固定到提交）：
 
 ```bash
-dsh plugin --profile desktop add github:M1ser1es/dsh-recyclebin
+dsh plugin --profile desktop add github:M1ser1es/dsh-recycle-center
 ```
 
 也可以克隆后安装本地目录，适合要改代码的场景：
 
 ```bash
-git clone https://github.com/M1ser1es/dsh-recyclebin.git dsh-recycle-center
+git clone https://github.com/M1ser1es/dsh-recycle-center.git dsh-recycle-center
 dsh plugin --profile desktop add ./dsh-recycle-center
 ```
 
@@ -261,7 +261,7 @@ dsh plugin --profile desktop remove dsh-recycle-center
 如果想自己改一版试试：
 
 ```bash
-git clone https://github.com/M1ser1es/dsh-recyclebin.git dsh-recycle-center
+git clone https://github.com/M1ser1es/dsh-recycle-center.git dsh-recycle-center
 dsh plugin add ./dsh-recycle-center
 ```
 

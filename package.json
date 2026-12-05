@@ -7,11 +7,11 @@
   "author": "M1ser1es (https://github.com/M1ser1es)",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/M1ser1es/dsh-recyclebin.git"
+    "url": "git+https://github.com/M1ser1es/dsh-recycle-center.git"
   },
-  "homepage": "https://github.com/M1ser1es/dsh-recyclebin#readme",
+  "homepage": "https://github.com/M1ser1es/dsh-recycle-center#readme",
   "bugs": {
-    "url": "https://github.com/M1ser1es/dsh-recyclebin/issues"
+    "url": "https://github.com/M1ser1es/dsh-recycle-center/issues"
   },
   "keywords": [
     "dsh",
