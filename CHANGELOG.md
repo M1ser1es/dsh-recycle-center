@@ -7,6 +7,13 @@
 
 ## [未发布]
 
+## [0.4.1] - 2026-12-06
+
+### 变更
+- GitHub 仓库更名为 `dsh-recycle-center`，`package.json` 的
+  `repository` / `homepage` / `bugs` 同步更新（旧地址由 GitHub 自动重定向）。
+- 无功能改动，只有元数据与链接。
+
 ## [0.4.0] - 2026-12-06
 
 ### 变更
