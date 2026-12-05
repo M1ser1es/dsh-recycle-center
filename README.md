@@ -213,28 +213,34 @@ DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目
 从 npm 安装（版本可控、有 registry 缓存）：
 
 ```bash
-dsh plugin add dsh-recycle-center
+dsh plugin --profile desktop add dsh-recycle-center
 ```
 
 从 GitHub 安装（DSH 会用 pnpm 按 Git 规格拉取，版本会被固定到提交）：
 
 ```bash
-dsh plugin add github:M1ser1es/dsh-recyclebin
+dsh plugin --profile desktop add github:M1ser1es/dsh-recyclebin
 ```
 
 也可以克隆后安装本地目录，适合要改代码的场景：
 
 ```bash
 git clone https://github.com/M1ser1es/dsh-recyclebin.git dsh-recycle-center
-dsh plugin add ./dsh-recycle-center
+dsh plugin --profile desktop add ./dsh-recycle-center
 ```
+
+> **`dsh` 命令不在 PATH 里？** DSH 桌面版自带的 CLI 在安装目录下：
+> `<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd`。
+> 可以用完整路径调用，或先把它的所在目录加进 PATH。
+>
+> `--profile` 是必填项，代表要装到哪个 profile；桌面版通常就是 `desktop`。
 
 装完**重启 DSH**（宿主半的代码只在启动时加载）。
 
 卸载前建议先把回收站里的对话恢复，否则它们留在 Windows 回收站里，DSH 界面上看不到：
 
 ```bash
-dsh plugin remove dsh-recycle-center
+dsh plugin --profile desktop remove dsh-recycle-center
 ```
 
 ## 反馈与开发
