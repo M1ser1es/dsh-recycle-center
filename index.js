@@ -1,5 +1,5 @@
 /**
- * dsh-session-bin —— 宿主半。
+ * dsh-recyclebin —— 宿主半。
  *
  * 三件事，对应三条规则：
  *
@@ -10,7 +10,7 @@
  *      并把「原来在第几个位置」记下来，恢复时放回原位。
  *
  *   2. 7 天内可恢复：每条删除记录写成一个独立文件
- *      <DSH_HOME>/session-bin/records/<会话 id>.json
+ *      <DSH_HOME>/recyclebin/records/<会话 id>.json
  *      恢复 = 把上面两样从回收站取回来 + 挂回原来的工作区原位。
  *
  *   3. 7 天后不可恢复：这条记录文件本身也被移进回收站。
@@ -32,12 +32,12 @@ import { callBin } from './lib/bin.js'
 import { attachmentIdsOfEvents, normalizeAttachmentId, parseLogEvents, readLogFile } from './lib/logtext.js'
 import { isSafeSessionId, isInside } from './lib/safety.js'
 
-export const name = 'dsh-session-bin'
+export const name = 'dsh-recyclebin'
 
 /** 只要 Web 服务器；其余服务用 ctx.get 取，取不到就明确拒绝而不是猜。 */
 export const inject = ['webServer']
 
-const ROUTE = '/dsh-session-bin'
+const ROUTE = '/dsh-recyclebin'
 const RETENTION_DAYS = 7
 const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
 const SWEEP_INTERVAL_MS = 30 * 60 * 1000
@@ -100,7 +100,7 @@ async function probeHome(logger) {
   const explicit = envHome()
   if (explicit !== '') {
     resolvedHome = explicit
-    try { logger?.info?.(`dsh-session-bin: home = ${resolvedHome}（来自 DSH_HOME）`) } catch { /* ignore */ }
+    try { logger?.info?.(`dsh-recyclebin: home = ${resolvedHome}（来自 DSH_HOME）`) } catch { /* ignore */ }
     return resolvedHome
   }
 
@@ -117,7 +117,7 @@ async function probeHome(logger) {
   candidates.push(join(homedir(), '.dsh'))
 
   resolvedHome = pickHome([...new Set(candidates)])
-  try { logger?.info?.(`dsh-session-bin: home = ${resolvedHome}`) } catch { /* ignore */ }
+  try { logger?.info?.(`dsh-recyclebin: home = ${resolvedHome}`) } catch { /* ignore */ }
   return resolvedHome
 }
 
@@ -139,14 +139,56 @@ function projCacheFile(sid) {
   return join(dshHome(), 'storages', 'session_projcache', 'sessions', sid + '.json')
 }
 
-/** 本插件自己的记录目录。 */
+/**
+ * 本插件自己的记录目录。
+ *
+ * 0.3.0 之前叫 `session-bin`，改名时会把旧目录**移动**成 `recyclebin`
+ * （见 migrateLegacyState）。移动失败时继续用旧目录 —— 宁愿名字不一致，
+ * 也不能让已有的删除记录凭空消失、恢复入口失效。
+ *
+ * @returns {string}
+ */
 function stateRoot() {
-  return join(dshHome(), 'session-bin')
+  const next = join(dshHome(), 'recyclebin')
+  if (existsSync(next)) return next
+  const prev = join(dshHome(), 'session-bin')
+  if (existsSync(prev)) return prev
+  return next
 }
 
 /** 7 天内的记录，每条一个文件。 */
 function recordsDir() {
   return join(stateRoot(), 'records')
+}
+
+/**
+ * 把旧名字的数据目录移过来：`<DSH_HOME>/session-bin` → `<DSH_HOME>/recyclebin`。
+ *
+ * 只做一次目录移动（rename），不复制、不删除任何记录。移动失败时
+ * `stateRoot()` 会继续用旧目录，界面照样能看到历史记录 —— 名字不一致
+ * 也比「恢复入口凭空消失」好。
+ *
+ * @param {any} [logger]
+ * @returns {Promise<void>}
+ */
+async function migrateLegacyState(logger) {
+  try {
+    const next = join(dshHome(), 'recyclebin')
+    const prev = join(dshHome(), 'session-bin')
+    if (existsSync(next) || !existsSync(prev)) return
+    await fsp.rename(prev, next)
+    try {
+      logger?.info?.('dsh-recyclebin: 数据目录已从 session-bin 迁移到 recyclebin')
+    } catch {
+      // 日志失败不影响迁移结果
+    }
+  } catch (error) {
+    try {
+      logger?.warn?.('dsh-recyclebin: 数据目录迁移失败，继续使用旧目录：' + String((error && error.message) || error))
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /** 已经恢复过的记录留在这里（本地归档，不进回收站）。 */
@@ -1536,7 +1578,7 @@ async function openAttachmentStore() {
  * @param {import('node:http').IncomingMessage} req
  */
 function requireOwnPage(req) {
-  if (req.headers['x-dsh-session-bin'] !== '1') throw new Error('缺少插件请求标记')
+  if (req.headers['x-dsh-recyclebin'] !== '1') throw new Error('缺少插件请求标记')
   const origin = req.headers.origin
   if (typeof origin !== 'string' || origin === '' || origin === 'null') return
   let host
@@ -1609,7 +1651,10 @@ function sendJson(res, status, body) {
 export function apply(ctx) {
   // 先把数据目录定下来，再创建状态目录——否则可能建到错误的 home 下。
   const ready = probeHome(ctx?.logger).catch(() => dshHome())
-  void ready.then(() => fsp.mkdir(recordsDir(), { recursive: true })).catch(() => {})
+  void ready
+    .then(() => migrateLegacyState(ctx?.logger))
+    .then(() => fsp.mkdir(recordsDir(), { recursive: true }))
+    .catch(() => {})
 
   const mount = (path, handler) => ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -1626,14 +1671,14 @@ export function apply(ctx) {
         }
       })()
     },
-  }), 'dsh-session-bin: ' + path)
+  }), 'dsh-recyclebin: ' + path)
 
   mount('/health', (req, res) => {
     const home = dshHome()
     sendJson(res, 200, {
       ok: true,
       plugin: name,
-      version: '0.2.1',
+      version: '0.3.0',
       home,
       homeResolved: resolvedHome !== null,
       homeHasSessions: existsSync(join(home, 'sessions')),
@@ -1750,7 +1795,7 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     clearTimeout(first)
     clearInterval(timer)
-  }, 'dsh-session-bin: sweep timer')
+  }, 'dsh-recyclebin: sweep timer')
 }
 
 // 给离线测试用的出口：这些函数不碰网络，可以直接对临时目录跑。

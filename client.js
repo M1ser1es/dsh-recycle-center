@@ -1,5 +1,5 @@
 /**
- * dsh-session-bin —— 浏览器半。
+ * dsh-recyclebin —— 浏览器半。
  *
  * 手写的模块加载器 bundle，没有构建步骤：执行它只登记一个工厂，
  * 真正的代码在模块物化时才跑。它贡献三处界面：
@@ -13,7 +13,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: 'dsh-session-bin',
+  id: 'dsh-recyclebin',
   factory: (require) => {
     const React = require('react')
 
@@ -30,9 +30,9 @@ window.__ModuleLoader__.load({
     const NativeModal = primitives && primitives.Modal ? primitives.Modal : null
 
     const h = React.createElement
-    const API = '/dsh-session-bin'
-    const NS = 'dsh-session-bin'
-    const PANEL_ID = 'session-bin'
+    const API = '/dsh-recyclebin'
+    const NS = 'dsh-recyclebin'
+    const PANEL_ID = 'recyclebin'
 
     /* ── 与宿主通信 ─────────────────────────────────────────────────── */
 
@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
       const init = {
         method: body === null ? 'GET' : 'POST',
         credentials: 'same-origin',
-        headers: { 'x-dsh-session-bin': '1' },
+        headers: { 'x-dsh-recyclebin': '1' },
       }
       if (body !== null) {
         init.headers['content-type'] = 'application/json'
@@ -715,20 +715,20 @@ window.__ModuleLoader__.load({
       // archive 400 / session-id 450。用 410 紧跟在「归档会话」下面。
       slots.inject('sidebar.workspaces.session.menu.item', () => slots.register({
         name: 'sidebar.workspaces.session.menu.item',
-        id: 'session-bin-delete',
+        id: 'recyclebin-delete',
         order: 410,
         inject: () => ({ purgeStore }),
       }, DeleteSessionMenuItem))
 
       slots.inject('shell.overlay', () => slots.register({
         name: 'shell.overlay',
-        id: 'session-bin-dialog',
+        id: 'recyclebin-dialog',
         inject: () => ({ purgeStore }),
       }, DeleteDialog))
 
       slots.inject('shell.overlay', () => slots.register({
         name: 'shell.overlay',
-        id: 'session-bin-attachments',
+        id: 'recyclebin-attachments',
         inject: () => ({ attachmentsStore }),
       }, AttachmentsDialog))
     }

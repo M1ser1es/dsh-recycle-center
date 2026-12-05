@@ -1,4 +1,4 @@
-# dsh-session-bin
+# dsh-recyclebin
 
 在 DeepSeek Harness 的会话「⋯」菜单里加一行红色的 **「删除会话」**（就在「归档会话」下面）：删掉的会话连同它的索引文件和附件一起进 **Windows 回收站**，7 天内可以在 DSH 里一键恢复。
 
@@ -49,7 +49,7 @@
 并触发 `session/disposed` → `api-session/removed`，侧栏那一行随即消失。
 释放不掉时插件会补发一条同名广播兜底，再不行就只能刷新页面或重启 DSH。
 
-也可以手动触发：`POST /dsh-session-bin/release`（`{sessionId, confirm:true}`），用来清理历史遗留的幽灵条目。
+也可以手动触发：`POST /dsh-recyclebin/release`（`{sessionId, confirm:true}`），用来清理历史遗留的幽灵条目。
 
 删除前先检查，任何一项不过就拒绝，**绝不退化成永久删除**：
 
@@ -72,7 +72,7 @@
 
 ### 3. 7 天后：删除记录本身进回收站
 
-插件会在 `<DSH_HOME>/session-bin/records/<会话 id>.json` 存一条记录，内容是：会话名、原目录、原工作区、原位置、被搬走的文件清单、删除时间、到期时间。
+插件会在 `<DSH_HOME>/recyclebin/records/<会话 id>.json` 存一条记录，内容是：会话名、原目录、原工作区、原位置、被搬走的文件清单、删除时间、到期时间。
 
 **满 7 天后，这条记录文件本身也被移进回收站。**
 
@@ -82,7 +82,7 @@
 
 | 情况 | 行为 |
 |---|---|
-| 会话目录已经自己回到原位（你手动还原过） | 记录转为本地归档 `session-bin/restored/` |
+| 会话目录已经自己回到原位（你手动还原过） | 记录转为本地归档 `recyclebin/restored/` |
 | 记录文件被占用，移不动 | 累加尝试次数，30 分钟后重试；三次失败后归档 |
 
 **任何时候都不会清空回收站**，也不会移动回收站里已有的任何条目。
@@ -136,7 +136,7 @@ C:\Users\你\.dsh\attachments\v1                          [打开文件夹]
 DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目录），所以子页面上只需要显示一个仓库路径；
 如果将来的 DSH 改成每个会话独立仓库，这个页面就需要把存储路径放到每一行的会话后面。
 
-对应接口：`GET /dsh-session-bin/attachments`、`POST /dsh-session-bin/attachments/clear-orphans`、`POST /dsh-session-bin/attachments/open`。
+对应接口：`GET /dsh-recyclebin/attachments`、`POST /dsh-recyclebin/attachments/clear-orphans`、`POST /dsh-recyclebin/attachments/open`。
 
 ## 它明确不做的事
 
@@ -156,8 +156,8 @@ DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目
 | 位置 | 内容 | 生命周期 |
 |---|---|---|
 | Windows 回收站 | 会话目录 + 索引文件 + 独占附件 | 由你在资源管理器里决定 |
-| `~/.dsh/session-bin/records/<sid>.json` | 删除记录（元数据，**不含对话内容**） | 恢复后立即进回收站；7 天后自动进回收站 |
-| `~/.dsh/session-bin/restored/<sid>.json` | 仅当记录移进回收站失败时的兜底归档 | 正常流程下不会产生 |
+| `~/.dsh/recyclebin/records/<sid>.json` | 删除记录（元数据，**不含对话内容**） | 恢复后立即进回收站；7 天后自动进回收站 |
+| `~/.dsh/recyclebin/restored/<sid>.json` | 仅当记录移进回收站失败时的兜底归档 | 正常流程下不会产生 |
 | `~/.dsh/cache/attachments/request-images/` | 图片的模型请求版本（可再生缓存） | 由「图片缓存」页手动清理 |
 
 记录里有一块 `attachments` 审计信息，专门用来回答「删的时候到底把哪些附件搬走了、哪些留下了、为什么」：
@@ -186,21 +186,21 @@ DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目
 2. 否则问宿主的 `@deepseek-ai/dsh-home-paths`（支持 DSH 的「显式配置」优先级）；
 3. 否则退回 `~/.dsh`。
 
-第 2、3 步之间用「谁真的有 `sessions/`」裁决，避免解析出一个空目录。解析失败不影响运行，会退回同步兜底。`GET /dsh-session-bin/health` 会回报 `home`、`homeResolved`、`homeHasSessions` 三个字段，方便核对插件看到的是不是 DSH 真正在用的目录。
+第 2、3 步之间用「谁真的有 `sessions/`」裁决，避免解析出一个空目录。解析失败不影响运行，会退回同步兜底。`GET /dsh-recyclebin/health` 会回报 `home`、`homeResolved`、`homeHasSessions` 三个字段，方便核对插件看到的是不是 DSH 真正在用的目录。
 
 ## 安装与卸载
 
 从 GitHub 安装（DSH 会用 pnpm 按 Git 规格拉取，版本会被固定到提交）：
 
 ```bash
-dsh plugin add github:M1ser1es/dsh-session-bin
+dsh plugin add github:M1ser1es/dsh-recyclebin
 ```
 
 也可以克隆后安装本地目录，适合要改代码的场景：
 
 ```bash
-git clone https://github.com/M1ser1es/dsh-session-bin.git
-dsh plugin add ./dsh-session-bin
+git clone https://github.com/M1ser1es/dsh-recyclebin.git
+dsh plugin add ./dsh-recyclebin
 ```
 
 装完**重启 DSH**（宿主半的代码只在启动时加载）。
@@ -208,7 +208,7 @@ dsh plugin add ./dsh-session-bin
 卸载前建议先把回收站里的对话恢复，否则它们留在 Windows 回收站里，DSH 界面上看不到：
 
 ```bash
-dsh plugin remove dsh-session-bin
+dsh plugin remove dsh-recyclebin
 ```
 
 ## 许可证

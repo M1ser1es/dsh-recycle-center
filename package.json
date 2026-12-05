@@ -1,17 +1,17 @@
 {
-  "name": "dsh-session-bin",
-  "version": "0.2.1",
+  "name": "dsh-recyclebin",
+  "version": "0.3.0",
   "type": "module",
   "description": "把 DSH 会话删进 Windows 回收站，7 天内可在 DSH 内恢复",
   "license": "MIT",
   "author": "M1ser1es (https://github.com/M1ser1es)",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/M1ser1es/dsh-session-bin.git"
+    "url": "git+https://github.com/M1ser1es/dsh-recyclebin.git"
   },
-  "homepage": "https://github.com/M1ser1es/dsh-session-bin#readme",
+  "homepage": "https://github.com/M1ser1es/dsh-recyclebin#readme",
   "bugs": {
-    "url": "https://github.com/M1ser1es/dsh-session-bin/issues"
+    "url": "https://github.com/M1ser1es/dsh-recyclebin/issues"
   },
   "keywords": [
     "dsh",
