@@ -15,7 +15,7 @@
 window.__ModuleLoader__.load({
   // 必须等于 package.json 的包名：宿主按包名注册客户端模块，
   // id 不一致时 factory 永远不会被 materialize，界面就"消失"了。
-  id: '@m1ser1es/dsh-recyclebin',
+  id: 'dsh-recycle-center',
   factory: (require) => {
     const React = require('react')
 
@@ -33,7 +33,7 @@ window.__ModuleLoader__.load({
 
     const h = React.createElement
     const API = '/dsh-recyclebin'
-    const NS = '@m1ser1es/dsh-recyclebin'
+    const NS = 'dsh-recycle-center'
     const PANEL_ID = 'recyclebin'
 
     /* ── 与宿主通信 ─────────────────────────────────────────────────── */

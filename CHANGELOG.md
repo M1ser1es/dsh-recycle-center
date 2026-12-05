@@ -7,18 +7,27 @@
 
 ## [未发布]
 
+## [0.4.0] - 2026-12-06
+
+### 变更
+- **npm 包名定为 `dsh-recycle-center`**。
+  开发过程中先后试过三个名字：`dsh-recyclebin`（被 npm 防抢注规则拒绝，
+  与已存在的 `dsh-session-bin` 过于相似）、`@m1ser1es/dsh-recyclebin`
+  （能发布，但安装命令带作用域）、`dsh-recycle-box`（语义不符）。
+- 插件 id、HTTP 路由 `/dsh-recyclebin`、数据目录 `~/.dsh/recyclebin` 全部保持不变，
+  只有 npm 包名与安装命令变化。
+
 ## [0.3.2] - 2026-12-06
 
 ### 修复
 - **界面消失**：客户端半的模块 id 必须等于 `package.json` 的包名。
   0.3.1 改包名时漏了这一处，宿主里插件正常加载（`/health` 正常），
   但浏览器端 `__ModuleLoader__` 找不到对应 id 的模块，侧边栏整块不见。
-  现在 `id` 与 `NS` 都改成 `@m1ser1es/dsh-recyclebin`。
 
 ## [0.3.1] - 2026-12-05
 
 ### 变更
-- 发布到 npm 时使用带作用域的名称 **`@m1ser1es/dsh-recyclebin`**：
+- 发布到 npm 时改用带作用域的名称 `@m1ser1es/dsh-recyclebin`：
   npm 的防抢注规则拒绝无作用域的 `dsh-recyclebin`（与已存在的 `dsh-session-bin` 过于相似）。
   插件 id、HTTP 路由、数据目录都不变，只是**安装时的包名**变了。
 

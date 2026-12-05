@@ -213,7 +213,7 @@ DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目
 从 npm 安装（版本可控、有 registry 缓存）：
 
 ```bash
-dsh plugin add @m1ser1es/dsh-recyclebin
+dsh plugin add dsh-recycle-center
 ```
 
 从 GitHub 安装（DSH 会用 pnpm 按 Git 规格拉取，版本会被固定到提交）：
@@ -225,8 +225,8 @@ dsh plugin add github:M1ser1es/dsh-recyclebin
 也可以克隆后安装本地目录，适合要改代码的场景：
 
 ```bash
-git clone https://github.com/M1ser1es/dsh-recyclebin.git
-dsh plugin add ./dsh-recyclebin
+git clone https://github.com/M1ser1es/dsh-recyclebin.git dsh-recycle-center
+dsh plugin add ./dsh-recycle-center
 ```
 
 装完**重启 DSH**（宿主半的代码只在启动时加载）。
@@ -234,7 +234,7 @@ dsh plugin add ./dsh-recyclebin
 卸载前建议先把回收站里的对话恢复，否则它们留在 Windows 回收站里，DSH 界面上看不到：
 
 ```bash
-dsh plugin remove @m1ser1es/dsh-recyclebin
+dsh plugin remove dsh-recycle-center
 ```
 
 ## 反馈与开发
@@ -255,8 +255,8 @@ dsh plugin remove @m1ser1es/dsh-recyclebin
 如果想自己改一版试试：
 
 ```bash
-git clone https://github.com/M1ser1es/dsh-recyclebin.git
-dsh plugin add ./dsh-recyclebin
+git clone https://github.com/M1ser1es/dsh-recyclebin.git dsh-recycle-center
+dsh plugin add ./dsh-recycle-center
 ```
 
 改完**重启 DSH** 才生效。`client.js` 只负责界面，`index.js` 是宿主半
