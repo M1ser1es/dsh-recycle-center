@@ -1,0 +1,5 @@
+# 这个组合包向 profile 的加载树里插入一个条目。
+# 条目 id 只在本插件内部使用；name 必须等于 package.json 的包名。
+- insert:
+    - id: session-bin
+      name: dsh-session-bin

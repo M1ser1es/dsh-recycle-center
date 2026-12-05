@@ -1,0 +1,48 @@
+{
+  "name": "dsh-session-bin",
+  "version": "0.2.1",
+  "type": "module",
+  "description": "把 DSH 会话删进 Windows 回收站，7 天内可在 DSH 内恢复",
+  "license": "MIT",
+  "author": "M1ser1es (https://github.com/M1ser1es)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/M1ser1es/dsh-session-bin.git"
+  },
+  "homepage": "https://github.com/M1ser1es/dsh-session-bin#readme",
+  "bugs": {
+    "url": "https://github.com/M1ser1es/dsh-session-bin/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "session",
+    "recycle-bin",
+    "windows"
+  ],
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "docs"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}

@@ -1,0 +1,1779 @@
+/**
+ * dsh-session-bin —— 宿主半。
+ *
+ * 三件事，对应三条规则：
+ *
+ *   1. 删除：把一个**不在运行中**的会话，连同它的索引文件，一起移进 Windows 回收站。
+ *      · 会话目录        <DSH_HOME>/sessions/<项目>/<会话 id>/
+ *      · 索引文件        <DSH_HOME>/storages/session_projcache/sessions/<会话 id>.json
+ *      搬之前先从工作区名单里摘掉（走 DSH 自己的 workspaceRegistry），
+ *      并把「原来在第几个位置」记下来，恢复时放回原位。
+ *
+ *   2. 7 天内可恢复：每条删除记录写成一个独立文件
+ *      <DSH_HOME>/session-bin/records/<会话 id>.json
+ *      恢复 = 把上面两样从回收站取回来 + 挂回原来的工作区原位。
+ *
+ *   3. 7 天后不可恢复：这条记录文件本身也被移进回收站。
+ *      于是它从「可恢复清单」里消失，会话再也没法通过本插件还原。
+ *
+ * 明确不做的事（写在这里，是为了让读代码的人能核实边界，而不是靠信任）：
+ *   · 不复制、不留档、不压缩备份 —— 数据只有一份，去向只有回收站；
+ *   · 不读也不写 workspace.json 等 DSH 核心存储文件；
+ *   · 不解析、不改写对话正文；
+ *   · 不碰会话上传的附件对象（它们按内容寻址全局共享，属于别的机制的领域）；
+ *   · 绝不清空回收站，也绝不移动回收站里已有的任何条目；
+ *   · 回收站装不下时一律拒绝，绝不退化成永久删除。
+ */
+
+import { existsSync, promises as fsp } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, join } from 'node:path'
+import { callBin } from './lib/bin.js'
+import { attachmentIdsOfEvents, normalizeAttachmentId, parseLogEvents, readLogFile } from './lib/logtext.js'
+import { isSafeSessionId, isInside } from './lib/safety.js'
+
+export const name = 'dsh-session-bin'
+
+/** 只要 Web 服务器；其余服务用 ctx.get 取，取不到就明确拒绝而不是猜。 */
+export const inject = ['webServer']
+
+const ROUTE = '/dsh-session-bin'
+const RETENTION_DAYS = 7
+const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
+const SWEEP_INTERVAL_MS = 30 * 60 * 1000
+const MAX_BODY_BYTES = 64 * 1024
+const RECORD_VERSION = 1
+
+/** 检查附件归属时最多扫多少个会话，超过就判定「算不清」并拒绝删除。 */
+const MAX_SCAN_SESSIONS = 300
+
+/** 附件盘点一次最多回给页面多少条（超出只报总数）。 */
+const MAX_REPORTED_ATTACHMENTS = 500
+
+/* ── 路径 ─────────────────────────────────────────────────────────────── */
+
+/**
+ * 解析出来的 DSH 数据目录。启动时由 {@link probeHome} 填一次。
+ * 还没解析出来时退回同步的默认值，所以任何时候调用都不会返回空。
+ * @type {string | null}
+ */
+let resolvedHome = null
+
+/**
+ * 同步能拿到的显式设置：`$DSH_HOME`。没设就是空串。
+ * @returns {string}
+ */
+function envHome() {
+  return typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : ''
+}
+
+/**
+ * 从候选里挑一个真的像 DSH 数据目录的：里面有 `sessions/`。
+ * 一个都没有就退回第一个，保持和旧行为一致。
+ * @param {string[]} list
+ * @returns {string}
+ */
+function pickHome(list) {
+  for (const candidate of list) {
+    if (existsSync(join(candidate, 'sessions'))) return candidate
+  }
+  return list[0]
+}
+
+/**
+ * 启动时解析一次数据目录。
+ *
+ * 优先级：
+ *   1. `$DSH_HOME` 显式设置 → 直接信，不再检查目录结构
+ *      （新建的空 home 本来就没有 sessions/，不能因此判它无效）
+ *   2. 否则问一下宿主的 `@deepseek-ai/dsh-home-paths`——它支持「显式配置」
+ *      这一级优先级，比环境变量更全
+ *   3. 再否则退回 `~/.dsh`
+ *
+ * 第 2、3 步之间用「谁真的有 sessions/」来裁决，避免解析出一个空目录。
+ * 整个函数失败不影响运行：`dshHome()` 会继续用同步兜底。
+ *
+ * @param {any} [logger]
+ * @returns {Promise<string>}
+ */
+async function probeHome(logger) {
+  const explicit = envHome()
+  if (explicit !== '') {
+    resolvedHome = explicit
+    try { logger?.info?.(`dsh-session-bin: home = ${resolvedHome}（来自 DSH_HOME）`) } catch { /* ignore */ }
+    return resolvedHome
+  }
+
+  const candidates = []
+  try {
+    const library = await import('@deepseek-ai/dsh-home-paths')
+    if (library && typeof library.resolveDshHome === 'function') {
+      const value = library.resolveDshHome()
+      if (typeof value === 'string' && value.trim() !== '') candidates.push(value.trim())
+    }
+  } catch {
+    // 插件通常解析不到宿主包，这里失败是常态，不是错误。
+  }
+  candidates.push(join(homedir(), '.dsh'))
+
+  resolvedHome = pickHome([...new Set(candidates)])
+  try { logger?.info?.(`dsh-session-bin: home = ${resolvedHome}`) } catch { /* ignore */ }
+  return resolvedHome
+}
+
+/**
+ * DSH 数据目录。启动解析完成前用同步兜底，任何时刻都不会返回空。
+ * @returns {string}
+ */
+function dshHome() {
+  return resolvedHome ?? (envHome() || join(homedir(), '.dsh'))
+}
+
+/** 会话存储根。 */
+function sessionsRoot() {
+  return join(dshHome(), 'sessions')
+}
+
+/** 会话的索引文件（投影缓存），删除时要一起进回收站。 */
+function projCacheFile(sid) {
+  return join(dshHome(), 'storages', 'session_projcache', 'sessions', sid + '.json')
+}
+
+/** 本插件自己的记录目录。 */
+function stateRoot() {
+  return join(dshHome(), 'session-bin')
+}
+
+/** 7 天内的记录，每条一个文件。 */
+function recordsDir() {
+  return join(stateRoot(), 'records')
+}
+
+/** 已经恢复过的记录留在这里（本地归档，不进回收站）。 */
+function restoredDir() {
+  return join(stateRoot(), 'restored')
+}
+
+/**
+ * 某条记录的文件路径。
+ * @param {string} sid
+ * @returns {string}
+ */
+function recordPath(sid) {
+  return join(recordsDir(), sid + '.json')
+}
+
+/* ── 记录读写 ─────────────────────────────────────────────────────────── */
+
+/**
+ * @typedef {object} Record
+ * @property {string} sid
+ * @property {string} title          删除时的显示名，恢复列表里显示它
+ * @property {string} dir            会话目录（绝对路径）
+ * @property {string[]} movedFiles   实际被移进回收站的全部路径
+ * @property {string|null} workspaceId 原来所属的工作区
+ * @property {string|null} beforeSid 原来紧跟在它后面的那个会话，null 表示它原本是最后一个
+ * @property {number} deletedAt
+ * @property {number} expiresAt
+ * @property {number} attempts
+ */
+
+/**
+ * 读一条记录；不存在或损坏返回 null。
+ * @param {string} sid
+ * @returns {Promise<Record | null>}
+ */
+async function readRecord(sid) {
+  if (!isSafeSessionId(sid)) return null
+  try {
+    const raw = await fsp.readFile(recordPath(sid), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (!parsed || parsed.sid !== sid || typeof parsed.dir !== 'string') return null
+    return normalizeRecord(parsed)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 把外部读到的对象收敛成可信形状。
+ * @param {any} raw
+ * @returns {Record}
+ */
+function normalizeRecord(raw) {
+  return {
+    version: RECORD_VERSION,
+    sid: String(raw.sid),
+    title: typeof raw.title === 'string' ? raw.title.slice(0, 200) : String(raw.sid),
+    dir: String(raw.dir),
+    movedFiles: Array.isArray(raw.movedFiles) ? raw.movedFiles.filter((p) => typeof p === 'string') : [],
+    workspaceId: typeof raw.workspaceId === 'string' ? raw.workspaceId : null,
+    beforeSid: typeof raw.beforeSid === 'string' ? raw.beforeSid : null,
+    deletedAt: Number(raw.deletedAt) || 0,
+    expiresAt: Number(raw.expiresAt) || 0,
+    attempts: Number(raw.attempts) || 0,
+    attachments: normalizeRecordAttachments(raw.attachments),
+  }
+}
+
+/**
+ * 记录里的附件审计块。旧记录没有这一块，返回 null 表示「未记录」。
+ * @param {any} raw
+ * @returns {{ referenced: number, movedIds: string[], movedArtifacts: number, keptShared: Array<{ id: string, sessions: string[], match: string }> } | null}
+ */
+function normalizeRecordAttachments(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const kept = Array.isArray(raw.keptShared) ? raw.keptShared : []
+  return {
+    referenced: Number(raw.referenced) || 0,
+    movedIds: Array.isArray(raw.movedIds) ? raw.movedIds.filter((id) => typeof id === 'string') : [],
+    movedArtifacts: Number(raw.movedArtifacts) || 0,
+    keptShared: kept
+      .filter((row) => row !== null && typeof row === 'object' && typeof row.id === 'string')
+      .map((row) => ({
+        id: String(row.id),
+        sessions: Array.isArray(row.sessions) ? row.sessions.filter((s) => typeof s === 'string') : [],
+        match: typeof row.match === 'string' ? row.match : 'unknown',
+      })),
+  }
+}
+
+/**
+ * 列出全部记录（目录里有什么就是什么，没有中心索引需要维护）。
+ * @returns {Promise<Record[]>}
+ */
+async function listRecords() {
+  let names
+  try {
+    names = await fsp.readdir(recordsDir())
+  } catch {
+    return []
+  }
+  const rows = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const record = await readRecord(name.slice(0, -5))
+    if (record) rows.push(record)
+  }
+  return rows
+}
+
+/**
+ * 原子地写一条记录。
+ * @param {Record} record
+ */
+async function writeRecord(record) {
+  await fsp.mkdir(recordsDir(), { recursive: true })
+  const target = recordPath(record.sid)
+  const tmp = target + '.tmp-' + process.pid
+  await fsp.writeFile(tmp, JSON.stringify(record, null, 2) + '\n', 'utf8')
+  await fsp.rename(tmp, target)
+}
+
+/**
+ * 把一条记录从「待恢复」挪到「已恢复」。这是本地移动，不进回收站。
+ * @param {Record} record
+ */
+async function archiveRecord(record) {
+  await fsp.mkdir(restoredDir(), { recursive: true })
+  const source = recordPath(record.sid)
+  const target = join(restoredDir(), record.sid + '.json')
+  try {
+    await fsp.rename(source, target)
+  } catch {
+    // 挪不动就退而求其次：把记录改成已恢复标记，不再出现在列表里
+    await fsp.writeFile(target, JSON.stringify({ ...record, restoredAt: Date.now() }, null, 2) + '\n', 'utf8').catch(() => {})
+  }
+}
+
+/* ── 串行化 ───────────────────────────────────────────────────────────── */
+
+/**
+ * 会改数据（移动文件、写记录）的操作排成一条队列，同一时刻只跑一个。
+ * 防的是连点：两个并发删除会把回收站和记录写成互相矛盾的状态。
+ */
+let mutationChain = Promise.resolve()
+
+/**
+ * @template T
+ * @param {() => Promise<T>} task
+ * @returns {Promise<T>}
+ */
+function withMutationLock(task) {
+  const run = mutationChain.then(task, task)
+  mutationChain = run.then(() => undefined, () => undefined)
+  return run
+}
+
+/* ── 会话目录 ─────────────────────────────────────────────────────────── */
+
+/**
+ * 路径是不是一个「真正的」目录或文件，而不是链接。
+ *
+ * Windows 的目录联接（Junction）和符号链接在 `lstat` 里表现为
+ * `isSymbolicLink() === true`、`isDirectory() === false`。如果用 `stat`
+ * （会跟随链接），一个塞进 sessions 目录的 Junction 就会被当成普通会话目录，
+ * 删除时顺着链接把别处的文件搬走。所以这里统一用 `lstat`，链接一律拒绝。
+ *
+ * @param {string} path
+ * @param {'dir'|'file'} kind
+ * @returns {Promise<boolean>}
+ */
+async function isRealEntry(path, kind) {
+  try {
+    const st = await fsp.lstat(path)
+    if (st.isSymbolicLink()) return false
+    return kind === 'dir' ? st.isDirectory() : st.isFile()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 找出这个会话 id 对应的存储目录。
+ * 结构是 <DSH_HOME>/sessions/<一级项目目录>/<会话 id>/，只按目录名精确匹配，
+ * 不把任何请求里的字符串拼进路径。
+ * 链接（Junction / 符号链接）不算会话目录，直接跳过。
+ * @param {string} sid
+ * @returns {Promise<string[]>}
+ */
+async function findSessionDirs(sid) {
+  if (!isSafeSessionId(sid)) return []
+  const root = sessionsRoot()
+  let projects
+  try {
+    projects = await fsp.readdir(root, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const hits = []
+  for (const project of projects) {
+    if (!project.isDirectory()) continue
+    const candidate = join(root, project.name, sid)
+    if (!isInside(root, candidate)) continue
+    if (await isRealEntry(candidate, 'dir')) hits.push(candidate)
+  }
+  return hits
+}
+
+/* ── 附件 ─────────────────────────────────────────────────────────────── */
+
+/**
+ * 会话目录里的日志文件名。DSH 用 `session.v<N>.jsonl.zstd`。
+ *
+ * 同一目录里理论上可能出现多代日志（迁移 / 回滚）。`readdir` 的顺序不保证，
+ * 所以这里显式挑**版本号最大**的那个，而不是拿第一个。
+ * @param {string} dir 会话目录
+ * @returns {Promise<string | null>}
+ */
+async function logFileIn(dir) {
+  try {
+    const rows = await fsp.readdir(dir)
+    let best = null
+    let bestVersion = -1
+    for (const row of rows) {
+      const match = /^session\.v(\d+)\.jsonl\.zstd$/.exec(row)
+      if (match === null) continue
+      const version = Number(match[1])
+      if (version > bestVersion) {
+        bestVersion = version
+        best = row
+      }
+    }
+    return best === null ? null : join(dir, best)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 一个附件摘要在磁盘上可能对应的全部产物。
+ *
+ * DSH 的附件是内容寻址的，同一个摘要可能出现在三处：
+ *   · objects/<前两位>/<摘要>        图片对象
+ *   · file-objects/<前两位>/<摘要>   通用文件字节
+ *   · files/<前两位>/<摘要>/         按文件名建立的只读硬链接目录
+ * 只返回实际存在的那些。
+ *
+ * @param {string} sha 附件摘要（64 位小写十六进制）
+ * @returns {Promise<string[]>}
+ */
+async function attachmentArtifacts(sha) {
+  const digest = normalizeAttachmentId(sha)
+  if (digest === null) return []
+  const base = join(dshHome(), 'attachments', 'v1')
+  const prefix = digest.slice(0, 2)
+  const candidates = [
+    join(base, 'objects', prefix, digest),
+    join(base, 'file-objects', prefix, digest),
+    join(base, 'files', prefix, digest),
+  ]
+  const found = []
+  for (const path of candidates) {
+    // 同样是 lstat：只认真正的文件/目录，链接一律跳过。
+    try {
+      const st = await fsp.lstat(path)
+      if (!st.isSymbolicLink() && (st.isFile() || st.isDirectory())) found.push(path)
+    } catch {
+      // 不存在就跳过
+    }
+  }
+  return found
+}
+
+/**
+ * 会话日志解析结果的缓存。
+ *
+ * 键是日志绝对路径，值是「上次解析时的 mtime/size + 摘要集合」。
+ * 删除流程要扫全部会话，而大多数会话的日志在两次删除之间根本不变，
+ * 缓存能把重复解析的代价摊掉。mtime 或 size 一变就重新解析。
+ * @type {Map<string, { mtimeMs: number, size: number, ids: string[], ok: boolean, reason?: string }>}
+ */
+const attachmentScanCache = new Map()
+
+/**
+ * 读一个会话的日志，列出它**结构化引用**的附件摘要。
+ *
+ * 判定只看内容块（`type: 'image' | 'file'` + `attachment.attachmentId`），
+ * 不看自由文本 —— 工具输出里打印的 JSON 或路径不会再被当成引用。
+ *
+ * @param {string} dir 会话目录
+ * @returns {Promise<{ ok: boolean, ids: string[], reason?: string }>}
+ */
+async function attachmentsOf(dir) {
+  const logPath = await logFileIn(dir)
+  if (!logPath) return { ok: true, ids: [] }
+
+  let stat
+  try {
+    stat = await fsp.stat(logPath)
+  } catch {
+    return { ok: false, ids: [], reason: '会话日志读不出来（可能过大或无法解析）' }
+  }
+
+  const cached = attachmentScanCache.get(logPath)
+  if (cached !== undefined && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.ok ? { ok: true, ids: cached.ids } : { ok: false, ids: [], reason: cached.reason }
+  }
+
+  const log = await readLogFile(logPath)
+  if (!log) {
+    const reason = '会话日志读不出来（可能过大或无法解析）'
+    attachmentScanCache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, ids: [], ok: false, reason })
+    return { ok: false, ids: [], reason }
+  }
+  if (!log.complete) {
+    const reason = '会话日志有帧解压失败，读不完整'
+    attachmentScanCache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, ids: [], ok: false, reason })
+    return { ok: false, ids: [], reason }
+  }
+
+  const scanned = attachmentIdsOfEvents(parseLogEvents(log.text))
+  if (scanned.truncated) {
+    const reason = '会话日志里存在异常巨大的事件，无法完整扫描附件引用'
+    attachmentScanCache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, ids: [], ok: false, reason })
+    return { ok: false, ids: [], reason }
+  }
+
+  const ids = [...scanned.ids]
+  attachmentScanCache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, ids, ok: true })
+  return { ok: true, ids }
+}
+
+/**
+ * 让缓存丢掉某个目录的条目（删除 / 恢复后调用，避免读到旧结论）。
+ * @param {string} dir
+ */
+function forgetAttachmentScan(dir) {
+  for (const key of [...attachmentScanCache.keys()]) {
+    if (key.startsWith(dir)) attachmentScanCache.delete(key)
+  }
+}
+
+/**
+ * 判断给定附件摘要里，哪些**还被别的会话引用**。
+ *
+ * 附件是内容寻址、全局去重的，一个摘要可能同时属于好几段对话。
+ * 只有确认没有任何别的会话**结构化引用**它，才敢跟着本次删除一起搬走。
+ *
+ * 保守原则：只要有一个会话的日志读不完整，就返回 null，
+ * 调用方据此拒绝删除 —— 算不清归属就不动手，免得把别人的附件带走。
+ *
+ * @param {string} sid 正在删除的会话
+ * @param {string[]} ids 候选摘要
+ * @returns {Promise<Map<string, string[]> | null>} id → 引用它的会话 id；null 表示扫描不可信
+ */
+async function sharedAttachmentIds(sid, ids) {
+  const shared = new Map()
+  if (ids.length === 0) return shared
+
+  const root = sessionsRoot()
+  let projects
+  try {
+    projects = await fsp.readdir(root, { withFileTypes: true })
+  } catch {
+    return null
+  }
+
+  const pending = new Set(ids)
+  let scanned = 0
+
+  for (const project of projects) {
+    if (!project.isDirectory()) continue
+    let sessions
+    try {
+      sessions = await fsp.readdir(join(root, project.name), { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const session of sessions) {
+      if (!session.isDirectory() || session.name === sid) continue
+      scanned += 1
+      if (scanned > MAX_SCAN_SESSIONS) return null
+
+      const dir = join(root, project.name, session.name)
+      const scan = await attachmentsOf(dir)
+      if (!scan.ok) return null
+
+      for (const id of [...pending]) {
+        if (!scan.ids.includes(id)) continue
+        const owners = shared.get(id)
+        if (owners === undefined) shared.set(id, [session.name])
+        else owners.push(session.name)
+        pending.delete(id)
+      }
+      if (pending.size === 0) return shared
+    }
+  }
+  return shared
+}
+
+/* ── 工作区与运行状态 ─────────────────────────────────────────────────── */
+
+/**
+ * @param {any} ctx
+ * @returns {any}
+ */
+function registryOf(ctx) {
+  try {
+    return ctx.get('workspaceRegistry')
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 会话现在挂在哪个工作区。
+ * @param {any} ctx
+ * @param {string} sid
+ * @returns {any} 工作区实体，找不到返回 undefined
+ */
+function workspaceOf(ctx, sid) {
+  const registry = registryOf(ctx)
+  if (!registry || typeof registry.list !== 'function') return undefined
+  try {
+    return registry.list().find((ws) => Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sid))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 会话的两个状态，必须分开看：
+ *
+ *   open   —— 内存里有没有它的句柄，也就是说它**开着**（标签页/面板里挂着）。
+ *             开着不等于在干活：一个闲置的标签页也会让这里为真。
+ *   active —— 宿主有没有登记进行中的工作（跑回合、工具调用、后台任务）。
+ *             这是 DSH 自己归档会话时用的那套判据（`workspace/session-activity`）。
+ *
+ * 只有 active 才阻止删除。只是开着的话允许删除，但要在界面上说清楚
+ * 「那个标签页会失效」，而不是拿「正在运行」糊弄用户。
+ *
+ * @param {any} ctx
+ * @param {string} sid
+ * @returns {Promise<{ open: boolean, active: boolean, work: string[] }>}
+ */
+async function liveness(ctx, sid) {
+  let open = false
+  try {
+    const sessions = ctx.get('sessions')
+    if (sessions && typeof sessions.get === 'function') open = sessions.get(sid) !== undefined
+  } catch {
+    // 取不到就当没开
+  }
+
+  let active = false
+  let work = []
+  try {
+    if (typeof ctx.waterfall === 'function') {
+      const rows = await ctx.waterfall('workspace/session-activity', { sessionId: sid }, () => Promise.resolve([]))
+      if (Array.isArray(rows) && rows.length > 0) {
+        active = true
+        work = rows.map((row) => String((row && (row.kind || row.label || row.name)) || '任务')).slice(0, 5)
+      }
+    }
+  } catch {
+    // 事件没有提供方是正常情况
+  }
+
+  return { open, active, work }
+}
+
+/**
+ * 把一个会话从宿主内存里释放掉。
+ *
+ * 为什么需要它：删除一个「还开着」的会话时，我们只摘了工作区名单、搬走了文件，
+ * 但宿主进程里那个会话实例还在。页面拿到的会话列表仍然包含它，
+ * 它又不属于任何工作区，于是被侧栏归到「未分组」里，看起来像是删除失败。
+ *
+ * DSH 的 `SessionStore` 给每个 `enter()` 进去的会话配了一个 detach 释放器：
+ * 调用它会把会话从 store 里删掉，并在 announced 之后广播 `session/disposed`，
+ * 上层再据此发出 `api-session/removed` —— 页面那一行就没了。
+ *
+ * 这是尽力而为：释放器由别的代码持有，调用它属于「替持有者松手」。
+ * 会话的文件其实已经删了，这个实例本来也干不了活，所以风险可控；
+ * 但任何一步不成立都只是返回「没释放」，绝不抛错影响删除结果。
+ *
+ * @param {any} ctx
+ * @param {string} sid
+ * @returns {{ released: boolean, reason: string, error?: string }}
+ */
+function releaseLiveSession(ctx, sid) {
+  if (!isSafeSessionId(sid)) return { released: false, reason: 'BAD_ID' }
+
+  let sessions
+  try {
+    sessions = ctx.get('sessions')
+  } catch {
+    sessions = undefined
+  }
+  if (!sessions || typeof sessions.get !== 'function') return { released: false, reason: 'NO_SERVICE' }
+
+  let session
+  try {
+    session = sessions.get(sid)
+  } catch {
+    session = undefined
+  }
+  if (session === undefined) return { released: false, reason: 'NOT_LIVE' }
+
+  try {
+    const entry = typeof sessions.liveEntryFor === 'function' ? sessions.liveEntryFor(session) : undefined
+    if (entry !== undefined && entry !== null && typeof entry.detach === 'function') {
+      entry.detach()
+      return { released: true, reason: 'DETACHED' }
+    }
+    return { released: false, reason: 'NO_ENTRY' }
+  } catch (error) {
+    return { released: false, reason: 'DETACH_FAILED', error: String((error && error.message) || error) }
+  }
+}
+
+/* ── 删除前分析 ───────────────────────────────────────────────────────── */
+
+/**
+ * 看一遍这个会话能不能安全地进回收站，并算出要搬哪些路径。
+ * @param {any} ctx
+ * @param {string} sid
+ * @returns {Promise<Record<string, any>>}
+ */
+async function analyze(ctx, sid) {
+  if (!isSafeSessionId(sid)) return { ok: false, code: 'BAD_ID', error: '会话 id 不合法' }
+
+  const dirs = await findSessionDirs(sid)
+  if (dirs.length === 0) return { ok: false, code: 'NOT_FOUND', error: '找不到这个会话的本地目录（可能已经不在本地了）' }
+  if (dirs.length > 1) {
+    return { ok: false, code: 'AMBIGUOUS', error: '这个会话 id 对应多个目录，我不替你猜要删哪一个：' + dirs.join(' , ') }
+  }
+
+  const dir = dirs[0]
+  const live = await liveness(ctx, sid)
+  const probe = await callBin('probe', { path: dir })
+  const ws = workspaceOf(ctx, sid)
+  const cache = projCacheFile(sid)
+  const cacheExists = existsSync(cache)
+  const attachments = await attachmentsOf(dir)
+
+  // 共享判定提前到这里做：确认对话框里就能给出准确数字，而不是「最多 N 个」。
+  // 扫描结果有缓存，removeSession 再算一次几乎不花时间。
+  let shared = null
+  let sharedFailed = null
+  if (attachments.ok && attachments.ids.length > 0) {
+    shared = await sharedAttachmentIds(sid, attachments.ids)
+    if (shared === null) sharedFailed = '无法完成附件归属扫描（有会话日志读不完整）'
+  }
+
+  const sharedCount = shared === null ? 0 : shared.size
+  const exclusiveIds = shared === null ? [] : attachments.ids.filter((id) => !shared.has(id))
+  const keptDetails = shared === null
+    ? []
+    : [...shared.entries()].map(([id, sessions]) => ({ id, sessions, match: 'content-block' }))
+
+  // 要搬走的总量 = 会话目录 + 索引文件（附件在删除那一刻再逐项确认归属后加入）
+  const totalBytes = (probe.bytes || 0) + (cacheExists ? (await sizeOf(cache)) : 0)
+
+  const attachmentText = attachments.ids.length === 0
+    ? ''
+    : sharedCount === 0
+      ? '和它的 ' + attachments.ids.length + ' 个附件'
+      : '和它独占的 ' + exclusiveIds.length + ' 个附件（另有 ' + sharedCount + ' 个仍被其他会话引用，会保留）'
+
+  let verdict = { tone: 'ok', text: '可以删除：会话目录、索引文件' + attachmentText + '会一起移进 Windows 回收站，7 天内能恢复。' }
+  if (live.active) verdict = { tone: 'bad', text: '这个会话正在执行任务（' + live.work.join('、') + '），不能删除。等它停下来再试。' }
+  else if (!attachments.ok) verdict = { tone: 'bad', text: '读不全会话日志（' + (attachments.reason || '未知原因') + '），无法确认它引用了哪些附件，已拒绝。' }
+  else if (sharedFailed !== null) verdict = { tone: 'bad', text: sharedFailed + '，为避免误删别人的附件已拒绝。' }
+  else if (!probe.ok) verdict = { tone: 'bad', text: '读不到回收站信息，无法确认能安全放入：' + (probe.error || probe.code || '未知原因') }
+  else if (probe.nukeOnDelete === 1) verdict = { tone: 'bad', text: '这台机器上该磁盘的回收站被关闭了（NukeOnDelete=1），删除会直接永久删除，已拒绝。' }
+  else if (!probe.quotaKnown || !(probe.capacityMB > 0)) verdict = { tone: 'bad', text: '查不到该磁盘的回收站容量，无法保证放进回收站，已拒绝。' }
+  else if (totalBytes > probe.capacityMB * 1024 * 1024) {
+    verdict = { tone: 'bad', text: '这个会话连索引共 ' + mb(totalBytes) + '，超过回收站容量 ' + probe.capacityMB + ' MB，放不进去，已拒绝。' }
+  }
+
+  const ids = ws && Array.isArray(ws.sessionIds) ? ws.sessionIds : []
+  const at = ids.indexOf(sid)
+
+  return {
+    ok: true,
+    sessionId: sid,
+    dir,
+    cache,
+    cacheExists,
+    bytes: totalBytes,
+    volume: probe.volume || '',
+    capacityMB: probe.capacityMB || 0,
+    running: live.active,
+    open: live.open,
+    work: live.work,
+    deletable: verdict.tone === 'ok',
+    verdict,
+    workspaceId: ws ? ws.id : null,
+    workspaceTitle: ws ? String(ws.title || '') : '',
+    beforeSid: at >= 0 && at + 1 < ids.length ? ids[at + 1] : null,
+    attachmentCount: attachments.ids.length,
+    attachmentIds: attachments.ids,
+    exclusiveIds,
+    keptShared: keptDetails,
+  }
+}
+
+/**
+ * 单个路径的体积，取不到算 0。
+ * @param {string} path
+ * @returns {Promise<number>}
+ */
+async function sizeOf(path) {
+  try {
+    const stat = await fsp.stat(path)
+    return stat.isFile() ? stat.size : 0
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * 字节转成好读的字符串。
+ * @param {number} bytes
+ * @returns {string}
+ */
+function mb(bytes) {
+  const value = Number(bytes) || 0
+  if (value < 1024 * 1024) return Math.max(1, Math.round(value / 1024)) + ' KB'
+  return (Math.round((value / 1048576) * 10) / 10) + ' MB'
+}
+
+/* ── 删除 ─────────────────────────────────────────────────────────────── */
+
+/**
+ * @param {any} ctx
+ * @param {string} sid
+ * @param {string} title
+ * @returns {Promise<Record<string, any>>}
+ */
+async function removeSession(ctx, sid, title) {
+  const info = await analyze(ctx, sid)
+  if (!info.ok) return info
+  if (!info.deletable) return { ok: false, code: 'REFUSED', error: info.verdict.text }
+
+  // 附件归属在删除这一刻再做一次权威判定（analyze 里那次只为展示）。
+  // 这一步失败就什么都不动。
+  const ids = info.attachmentIds || []
+  const shared = await sharedAttachmentIds(sid, ids)
+  if (shared === null) {
+    return {
+      ok: false,
+      code: 'ATTACHMENT_SCAN_FAILED',
+      error: '这个会话引用了 ' + ids.length + ' 个附件，但没法确认它们是否还被别的会话共用（有会话日志读不完整），为避免误删别人的附件，已取消本次删除。',
+    }
+  }
+  const exclusive = ids.filter((id) => !shared.has(id))
+  const keptShared = [...shared.entries()].map(([id, sessions]) => ({ id, sessions, match: 'content-block' }))
+  const artifacts = []
+  for (const id of exclusive) artifacts.push(...await attachmentArtifacts(id))
+
+  // 先摘名单，再搬文件。顺序是刻意的：
+  //   摘名单失败 → 什么都没动，直接报错；
+  //   搬文件失败 → 用 attachSession 挂回去，这一步是 DSH 自己的接口，可靠。
+  const ws = workspaceOf(ctx, sid)
+  let detached = false
+  if (ws) {
+    try {
+      await ws.detachSession(sid)
+      detached = true
+    } catch (error) {
+      return { ok: false, code: 'DETACH_FAILED', error: '从工作区名单里摘除失败，未做任何移动：' + String((error && error.message) || error) }
+    }
+  }
+
+  // 全部要搬走的东西：会话目录 + 索引文件 + 只属于它的附件产物
+  const targets = [info.dir]
+  if (info.cacheExists) targets.push(info.cache)
+  targets.push(...artifacts)
+
+  const moved = await callBin('recycle', { paths: targets })
+  const rows = moved && Array.isArray(moved.results) ? moved.results : []
+  const byPath = new Map(rows.map((row) => [row.path, row]))
+  const failed = targets.filter((path) => !(byPath.get(path) && byPath.get(path).ok))
+
+  if (failed.length > 0) {
+    // 只把确实还在原位的文件挂回去，避免留下指向空目录的幽灵条目。
+    if (detached && ws && existsSync(info.dir)) {
+      try { await ws.attachSession(sid) } catch { /* 下面会如实说明 */ }
+    }
+    const detail = failed
+      .map((path) => basename(path) + '：' + String((byPath.get(path) && (byPath.get(path).error || byPath.get(path).code)) || '未知原因'))
+      .join('；')
+    return { ok: false, code: 'RECYCLE_FAILED', error: '没能全部移进回收站，已尽量保持原样：' + detail }
+  }
+
+  // 释放宿主内存里的会话实例。
+  //
+  // 删除一个「还开着」的会话时，我们摘了工作区名单、搬走了文件，但宿主进程里
+  // 那个会话实例还在。页面拿到的列表仍然包含它，它又不属于任何工作区，
+  // 于是被侧栏归到「未分组」里，看起来像是删除失败。
+  //
+  // 释放成功时 DSH 自己会广播 session/disposed → api-session/removed，
+  // 页面那一行自动消失；释放不掉时补发一条同名广播兜底。
+  const release = releaseLiveSession(ctx, sid)
+  if (!release.released) {
+    try {
+      ctx.emit('api-session/removed', sid)
+    } catch {
+      // 某些组合里这个事件没有订阅方，忽略
+    }
+  }
+
+  // 释放会触发投影缓存的最终 checkpoint —— 它可能把刚搬走的
+  // `storages/session_projcache/sessions/<sid>.json` 又写回原路径。
+  // 这里补一轮检查：复活了就再搬一次，把实际搬走的路径并进 movedFiles。
+  const extraMoved = await recycleResurrected(targets)
+
+  const now = Date.now()
+  const record = {
+    version: RECORD_VERSION,
+    sid,
+    title: String(title || sid).slice(0, 200),
+    dir: info.dir,
+    movedFiles: [...new Set([...targets, ...extraMoved])],
+    workspaceId: ws ? String(ws.id) : null,
+    beforeSid: info.beforeSid,
+    deletedAt: now,
+    expiresAt: now + RETENTION_MS,
+    attempts: 0,
+    // 审计用：谁被搬走、谁被保留、被哪些会话以什么方式引用。
+    // 旧记录没有这一块，读取时按空处理。
+    attachments: {
+      referenced: ids.length,
+      movedIds: exclusive.slice(),
+      movedArtifacts: artifacts.length,
+      keptShared,
+    },
+  }
+
+  // 记录写不进去时删除已经发生了，不能谎报失败；如实告诉用户「能删，但列表里看不到」。
+  let recorded = true
+  try {
+    await writeRecord(record)
+  } catch {
+    recorded = false
+  }
+
+  // 日志已经搬走，缓存里那份结论作废。
+  forgetAttachmentScan(info.dir)
+
+  return {
+    ok: true,
+    sessionId: sid,
+    dir: info.dir,
+    bytes: info.bytes,
+    workspaceId: record.workspaceId,
+    expiresAt: record.expiresAt,
+    movedFiles: record.movedFiles.length,
+    movedAfterRelease: extraMoved.length,
+    attachments: {
+      referencedIds: ids.length,
+      movedIds: exclusive.length,
+      movedArtifacts: artifacts.length,
+      keptShared,
+    },
+    wasLive: info.open === true,
+    released: release.released,
+    releaseReason: release.reason,
+    recorded,
+    warning: recorded ? undefined : '文件已进回收站，但删除记录没写成功，界面上不会出现「恢复」入口；需要时可以去 Windows 回收站手动还原。',
+  }
+}
+
+/**
+ * 搬完之后再查一轮：释放会话可能让某些文件被写回原路径。
+ *
+ * 每一轮等一会儿再看，复活了就再搬一次；最多两轮，避免无限循环。
+ * @param {string[]} paths 原本要搬走的路径
+ * @returns {Promise<string[]>} 补搬成功的路径
+ */
+async function recycleResurrected(paths) {
+  const extra = []
+  for (let round = 0; round < 2; round += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    const back = paths.filter((path) => existsSync(path))
+    if (back.length === 0) break
+    const result = await callBin('recycle', { paths: back })
+    const rows = result && Array.isArray(result.results) ? result.results : []
+    for (const row of rows) {
+      if (row && row.ok === true) extra.push(row.path)
+    }
+  }
+  return extra
+}
+
+/* ── 恢复 ─────────────────────────────────────────────────────────────── */
+
+/**
+ * 把一条记录对应的文件从回收站取回来，再挂回原工作区的原位置。
+ * @param {any} ctx
+ * @param {string} sid
+ * @returns {Promise<Record<string, any>>}
+ */
+async function restoreSession(ctx, sid) {
+  if (!isSafeSessionId(sid)) return { ok: false, code: 'BAD_ID', error: '会话 id 不合法' }
+
+  const record = await readRecord(sid)
+  if (!record) return { ok: false, code: 'NOT_TRACKED', error: '没有这个会话的删除记录（可能已超过 7 天，或不是本插件删的）' }
+  if (Date.now() > record.expiresAt) return { ok: false, code: 'EXPIRED', error: '已超过 7 天保留期，这条记录不再支持恢复' }
+  if (!isInside(sessionsRoot(), record.dir)) {
+    return { ok: false, code: 'BAD_DIR', error: '记录里的原始目录不在会话存储根内，已拒绝恢复' }
+  }
+  if (existsSync(record.dir)) {
+    return { ok: false, code: 'ALREADY_BACK', error: '原位置已经有同名目录了，先处理它再恢复' }
+  }
+
+  // 逐个从回收站取回；已经自己回来的就跳过。
+  // 记录文件是本地的普通文件，理论上可能被改过，所以每个路径都要再过一遍范围检查：
+  // 只允许会话存储根、索引目录、附件仓库这三处。
+  const allowedRoots = [
+    sessionsRoot(),
+    join(dshHome(), 'storages', 'session_projcache'),
+    join(dshHome(), 'attachments', 'v1'),
+  ]
+  const restored = []
+  const failures = []
+  for (const path of record.movedFiles) {
+    if (typeof path !== 'string' || !allowedRoots.some((root) => isInside(root, path))) {
+      failures.push({ path: String(path), code: 'OUT_OF_SCOPE', error: '记录里的路径不在允许范围内，已跳过' })
+      continue
+    }
+    if (existsSync(path)) {
+      restored.push(path)
+      continue
+    }
+    // 回收站里记的是「原位置」的长路径。如果记录里存的是 8.3 短名
+    // （比如 C:\Users\M1SER4~1\…），直接拿 dirname 去比会对不上，
+    // 所以先把父目录解析成长路径再作为匹配依据。
+    const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
+    const result = await callBin('restore', { name: basename(path), location: parent })
+    if (result.ok && existsSync(path)) restored.push(path)
+    else failures.push({ path, code: result.code || 'RESTORE_FAILED', error: result.error })
+  }
+
+  if (!existsSync(record.dir)) {
+    const first = failures[0]
+    const reason = first && first.code === 'NOT_IN_BIN'
+      ? '回收站里找不到这个目录了（可能被清空，或已经被手动还原过）'
+      : first && first.code === 'NO_RESTORE_VERB'
+        ? '回收站条目上没有找到「还原」动作，请手动在资源管理器里还原'
+        : '从回收站还原失败：' + String((first && (first.error || first.code)) || '未知原因')
+    return { ok: false, code: (first && first.code) || 'RESTORE_FAILED', error: reason, failures }
+  }
+
+  // 文件回来了，再挂回工作区，并尽量放回原来的位置。
+  let reattached = false
+  let positionRestored = false
+  let attachError = null
+  if (record.workspaceId) {
+    const registry = registryOf(ctx)
+    const ws = registry && typeof registry.get === 'function' ? registry.get(record.workspaceId) : undefined
+    if (ws && typeof ws.attachSession === 'function') {
+      try {
+        await ws.attachSession(sid)
+        reattached = true
+        if (typeof ws.insertSessionBefore === 'function') {
+          try {
+            await ws.insertSessionBefore(sid, record.beforeSid === null ? undefined : record.beforeSid)
+            positionRestored = true
+          } catch {
+            // 原来那个「后面的会话」可能已经被删了；位置放不回去，但会话已经在列表里。
+          }
+        }
+      } catch (error) {
+        attachError = String((error && error.message) || error)
+      }
+    } else {
+      attachError = '原来的工作区已经不在了'
+    }
+  } else {
+    attachError = '删除时它就不在任何工作区里'
+  }
+
+  // 恢复成功后不再往 restored/ 里留一份归档：这条记录也移进回收站，
+  // 插件的状态目录里就什么都不剩。万一移不动（被占用等），退回本地归档，
+  // 至少不会让一条已经恢复的记录重新出现在「可恢复」列表里。
+  const wiped = await callBin('recycle', { paths: [recordPath(sid)] })
+  const wipedRow = wiped && Array.isArray(wiped.results) ? wiped.results[0] : null
+  const recordCleared = Boolean(wipedRow && wipedRow.ok === true)
+  if (!recordCleared) await archiveRecord(record)
+
+  return {
+    ok: true,
+    sessionId: sid,
+    dir: record.dir,
+    restored,
+    failures,
+    reattached,
+    positionRestored,
+    attachError,
+    recordCleared,
+  }
+}
+
+/* ── 7 天到期 ─────────────────────────────────────────────────────────── */
+
+/**
+ * 到期处理：把记录文件本身移进回收站。
+ *
+ * 记录没了，会话就无法再通过本插件恢复 —— 这正是「7 天后不可恢复」的实现方式。
+ * 注意这里搬的是记录，不是用户数据：会话目录早在删除那一刻就已经在回收站里了。
+ *
+ * @returns {Promise<{ settled: number, details: any[] }>}
+ */
+async function sweepExpired() {
+  const records = await listRecords()
+  const now = Date.now()
+  const due = records.filter((record) => record.expiresAt > 0 && record.expiresAt <= now)
+  if (due.length === 0) return { settled: 0, details: [] }
+
+  const details = []
+  let settled = 0
+
+  for (const record of due) {
+    // 会话目录自己回来了（用户手动还原过），就没必要再保留记录，但也不该
+    // 把记录扔进回收站去占地方 —— 直接归档到本地即可。
+    if (existsSync(record.dir)) {
+      await archiveRecord(record)
+      details.push({ sid: record.sid, action: 'kept', reason: '目录已经回到原位，记录转为本地归档' })
+      settled += 1
+      continue
+    }
+
+    const result = await callBin('recycle', { paths: [recordPath(record.sid)] })
+    const row = result && Array.isArray(result.results) ? result.results[0] : null
+    if (row && row.ok) {
+      settled += 1
+      details.push({ sid: record.sid, action: 'record-moved-to-bin' })
+    } else {
+      // 移不动（比如被占用）：累加次数，下次再试；连续三次失败就放弃这条记录。
+      const attempts = record.attempts + 1
+      if (attempts >= 3) {
+        await archiveRecord({ ...record, attempts })
+        details.push({ sid: record.sid, action: 'gave-up', attempts })
+        settled += 1
+      } else {
+        await writeRecord({ ...record, attempts })
+        details.push({ sid: record.sid, action: 'retry-later', attempts })
+      }
+    }
+  }
+
+  return { settled, details }
+}
+
+/* ── 立即忘记一条记录 ─────────────────────────────────────────────────── */
+
+/**
+ * 把某条删除记录**现在就**移进回收站，不用等 7 天。
+ *
+ * 只是提前了到期动作：记录文件进回收站，于是它从页面列表里消失，这个会话
+ * 也就无法再通过本插件恢复。会话本身和它的文件早在删除那一刻就已经在回收站里，
+ * 这里不会再动它们 —— 它们仍然可以自己在资源管理器里还原。
+ *
+ * @param {string} sid
+ * @returns {Promise<Record<string, any>>}
+ */
+async function forgetRecord(sid) {
+  if (!isSafeSessionId(sid)) return { ok: false, code: 'BAD_ID', error: '会话 id 不合法' }
+
+  const record = await readRecord(sid)
+  if (!record) return { ok: false, code: 'NOT_TRACKED', error: '没有这条删除记录（可能已经恢复或已过期）' }
+
+  const result = await callBin('recycle', { paths: [recordPath(sid)] })
+  const row = result && Array.isArray(result.results) ? result.results[0] : null
+  if (!row || row.ok !== true) {
+    return {
+      ok: false,
+      code: 'RECYCLE_FAILED',
+      error: '没能把删除记录移进回收站：' + String((row && (row.error || row.code)) || (result && result.error) || '未知原因'),
+    }
+  }
+
+  return {
+    ok: true,
+    sessionId: sid,
+    message: '这条删除记录已移进回收站，页面里不再显示它。会话文件本来就在回收站里，需要时仍可在资源管理器中还原。',
+  }
+}
+
+/* ── 图片请求缓存 ─────────────────────────────────────────────────────── */
+
+/**
+ * 发给模型之前生成的「请求版本」图片缓存。
+ *
+ * 和会话删除是两件不同的事：这里存的不是原图，而是按模型要求缩放/重编码后的
+ * 派生副本，纯缓存、可再生。所以它不跟着会话删除走，而是单独给一个入口。
+ * @returns {string}
+ */
+function cacheRoot() {
+  return join(dshHome(), 'cache', 'attachments', 'request-images')
+}
+
+/**
+ * 统计缓存目录的文件数与总字节。
+ * @returns {Promise<{ exists: boolean, files: number, bytes: number }>}
+ */
+async function cacheStats() {
+  const root = cacheRoot()
+  if (!existsSync(root)) return { exists: false, files: 0, bytes: 0 }
+  let files = 0
+  let bytes = 0
+  const walk = async (dir) => {
+    let entries
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        await walk(full)
+        continue
+      }
+      if (!entry.isFile()) continue
+      try {
+        const stat = await fsp.stat(full)
+        files += 1
+        bytes += stat.size
+      } catch {
+        // 刚好被删掉的文件不算
+      }
+    }
+  }
+  await walk(root)
+  return { exists: true, files, bytes }
+}
+
+/**
+ * 把整个图片缓存目录移进回收站。
+ *
+ * 同样的纪律：先确认回收站可用、装得下，再动手；装不下就拒绝，
+ * 绝不用「反正是缓存」当借口退化成永久删除。
+ * @returns {Promise<Record<string, any>>}
+ */
+async function clearCache() {
+  const root = cacheRoot()
+  if (!existsSync(root)) return { ok: true, moved: 0, bytes: 0, message: '没有缓存需要清理' }
+
+  const stats = await cacheStats()
+  const probe = await callBin('probe', { path: root })
+  if (!probe.ok) {
+    return { ok: false, code: 'PROBE_FAILED', error: '读不到回收站信息，已取消：' + String(probe.error || probe.code || '未知原因') }
+  }
+  if (probe.nukeOnDelete === 1) {
+    return { ok: false, code: 'BIN_DISABLED', error: '这台机器上该磁盘的回收站被关闭了，清理会变成永久删除，已取消。' }
+  }
+  if (!probe.quotaKnown || !(probe.capacityMB > 0)) {
+    return { ok: false, code: 'QUOTA_UNKNOWN', error: '查不到该磁盘的回收站容量，无法保证放进回收站，已取消。' }
+  }
+  if ((probe.bytes || 0) > probe.capacityMB * 1024 * 1024) {
+    return { ok: false, code: 'TOO_BIG', error: '缓存共 ' + mb(probe.bytes) + '，超过回收站容量 ' + probe.capacityMB + ' MB，已取消。' }
+  }
+
+  const result = await callBin('recycle', { paths: [root] })
+  const row = result && Array.isArray(result.results) ? result.results[0] : null
+  if (!row || row.ok !== true) {
+    return {
+      ok: false,
+      code: 'RECYCLE_FAILED',
+      error: '没能把缓存移进回收站：' + String((row && (row.error || row.code)) || (result && result.error) || '未知原因'),
+    }
+  }
+  return { ok: true, moved: stats.files, bytes: stats.bytes, message: '图片缓存已移进回收站，下次发送图片时会自动重新生成。' }
+}
+
+/* ── 附件仓库盘点 ─────────────────────────────────────────────────────── */
+
+/**
+ * 附件仓库根。DSH 的附件是**全局一份**、按内容寻址的，不按会话分目录。
+ * @returns {string}
+ */
+function attachmentStoreRoot() {
+  return join(dshHome(), 'attachments', 'v1')
+}
+
+/**
+ * 会话标题（读投影缓存）。读不到就退回会话 id。
+ * @param {string} sid
+ * @returns {string}
+ */
+async function sessionTitle(sid) {
+  try {
+    const raw = await fsp.readFile(join(dshHome(), 'storages', 'session_projcache', 'sessions', sid + '.json'), 'utf8')
+    const doc = JSON.parse(raw)
+    const title = doc && doc.record && doc.record.rows && doc.record.rows.title && doc.record.rows.title.val
+    if (typeof title === 'string' && title.trim() !== '') return title.trim().slice(0, 120)
+  } catch {
+    // 没有索引就用 id
+  }
+  return sid
+}
+
+/**
+ * 建立「附件摘要 → 引用了它的会话」索引。
+ *
+ * 只统计结构化引用（和删除判定同一套函数）。任何一个会话的日志读不完整就返回
+ * null —— 那样就无法断定谁是孤儿，宁可什么都不清。
+ * @returns {Promise<Map<string, string[]> | null>}
+ */
+async function referenceIndex() {
+  const root = sessionsRoot()
+  let projects
+  try {
+    projects = await fsp.readdir(root, { withFileTypes: true })
+  } catch {
+    return new Map()
+  }
+
+  const index = new Map()
+  let scanned = 0
+  for (const project of projects) {
+    if (!project.isDirectory()) continue
+    let sessions
+    try {
+      sessions = await fsp.readdir(join(root, project.name), { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const session of sessions) {
+      if (!session.isDirectory()) continue
+      scanned += 1
+      if (scanned > MAX_SCAN_SESSIONS) return null
+      const scan = await attachmentsOf(join(root, project.name, session.name))
+      if (!scan.ok) return null
+      for (const id of scan.ids) {
+        const owners = index.get(id)
+        if (owners === undefined) index.set(id, [session.name])
+        else if (!owners.includes(session.name)) owners.push(session.name)
+      }
+    }
+  }
+  return index
+}
+
+/**
+ * 递归统计目录字节数。
+ * @param {string} dir
+ * @returns {Promise<number>}
+ */
+async function directorySize(dir) {
+  let total = 0
+  let entries
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      total += await directorySize(full)
+      continue
+    }
+    if (!entry.isFile()) continue
+    try {
+      total += (await fsp.stat(full)).size
+    } catch {
+      // 刚被删掉的文件不算
+    }
+  }
+  return total
+}
+
+/**
+ * 盘点附件仓库：每个摘要的产物、大小、被哪些会话引用。
+ *
+ * @returns {Promise<Record<string, any>>}
+ */
+async function attachmentInventory() {
+  const refs = await referenceIndex()
+  if (refs === null) {
+    return {
+      ok: false,
+      code: 'SCAN_FAILED',
+      error: '有会话日志读不完整，无法判断哪些附件没人引用，已取消盘点（清理也一并取消）。',
+    }
+  }
+
+  const base = attachmentStoreRoot()
+  const rows = new Map()
+  const ensure = (id) => {
+    let row = rows.get(id)
+    if (row === undefined) {
+      row = { id, bytes: 0, artifacts: [], names: [], sessions: [] }
+      rows.set(id, row)
+    }
+    return row
+  }
+
+  for (const kind of ['objects', 'file-objects', 'files']) {
+    const kindRoot = join(base, kind)
+    let buckets
+    try {
+      buckets = await fsp.readdir(kindRoot, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const bucket of buckets) {
+      if (!bucket.isDirectory()) continue
+      const bucketPath = join(kindRoot, bucket.name)
+      if (!isInside(base, bucketPath)) continue
+      let entries
+      try {
+        entries = await fsp.readdir(bucketPath, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        const id = normalizeAttachmentId(entry.name)
+        if (id === null) continue
+        const full = join(bucketPath, entry.name)
+        let stat
+        try {
+          stat = await fsp.lstat(full)
+        } catch {
+          continue
+        }
+        if (stat.isSymbolicLink()) continue
+        const row = ensure(id)
+        const bytes = stat.isDirectory() ? await directorySize(full) : stat.size
+        row.bytes += bytes
+        row.artifacts.push({ kind, path: full, bytes })
+        if (kind === 'files' && stat.isDirectory()) {
+          try {
+            for (const name of await fsp.readdir(full)) {
+              if (!row.names.includes(name)) row.names.push(name)
+            }
+          } catch {
+            // 读不到名字就算了
+          }
+        }
+      }
+    }
+  }
+
+  const items = []
+  let totalBytes = 0
+  let orphanCount = 0
+  let orphanBytes = 0
+  for (const row of rows.values()) {
+    const owners = refs.get(row.id) || []
+    const orphan = owners.length === 0
+    totalBytes += row.bytes
+    if (orphan) {
+      orphanCount += 1
+      orphanBytes += row.bytes
+    }
+    items.push({
+      id: row.id,
+      bytes: row.bytes,
+      artifacts: row.artifacts.length,
+      names: row.names.slice(0, 3),
+      orphan,
+      sessions: owners.map((sid) => ({ id: sid, title: sid })),
+    })
+  }
+
+  // 孤儿排前面，其余按体积降序
+  items.sort((a, b) => (a.orphan === b.orphan ? b.bytes - a.bytes : a.orphan ? -1 : 1))
+
+  // 会话标题是异步读的，补上（只补有归属的，孤儿没有）
+  const titles = new Map()
+  for (const item of items) {
+    for (const owner of item.sessions) {
+      if (!titles.has(owner.id)) titles.set(owner.id, await sessionTitle(owner.id))
+      owner.title = titles.get(owner.id)
+    }
+  }
+
+  const capped = items.slice(0, MAX_REPORTED_ATTACHMENTS)
+  return {
+    ok: true,
+    store: base,
+    total: items.length,
+    totalBytes,
+    orphanCount,
+    orphanBytes,
+    truncated: items.length > capped.length,
+    items: capped,
+  }
+}
+
+/**
+ * 把孤儿附件移进回收站。
+ * @returns {Promise<Record<string, any>>}
+ */
+async function clearOrphans() {
+  const refs = await referenceIndex()
+  if (refs === null) {
+    return { ok: false, code: 'SCAN_FAILED', error: '有会话日志读不完整，无法判断哪些附件没人引用，已取消清理。' }
+  }
+
+  const base = attachmentStoreRoot()
+  const targets = []
+  let bytes = 0
+  for (const kind of ['objects', 'file-objects', 'files']) {
+    const kindRoot = join(base, kind)
+    let buckets
+    try {
+      buckets = await fsp.readdir(kindRoot, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const bucket of buckets) {
+      if (!bucket.isDirectory()) continue
+      const bucketPath = join(kindRoot, bucket.name)
+      let entries
+      try {
+        entries = await fsp.readdir(bucketPath, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        const id = normalizeAttachmentId(entry.name)
+        if (id === null) continue
+        if (refs.has(id)) continue
+        const full = join(bucketPath, entry.name)
+        try {
+          const stat = await fsp.lstat(full)
+          if (stat.isSymbolicLink()) continue
+          bytes += stat.isDirectory() ? await directorySize(full) : stat.size
+        } catch {
+          continue
+        }
+        targets.push(full)
+      }
+    }
+  }
+
+  if (targets.length === 0) return { ok: true, moved: 0, bytes: 0, message: '没有需要清理的孤儿附件' }
+
+  const result = await callBin('recycle', { paths: targets })
+  const rows = result && Array.isArray(result.results) ? result.results : []
+  const moved = rows.filter((row) => row && row.ok === true).length
+  const failed = rows.filter((row) => row && row.ok !== true)
+  return {
+    ok: failed.length === 0,
+    moved,
+    bytes,
+    failed: failed.slice(0, 5).map((row) => ({ path: row.path, error: String(row.error || row.code || '未知原因') })),
+    message: '已把 ' + moved + ' 个孤儿附件移进回收站',
+  }
+}
+
+/**
+ * 在资源管理器里打开附件仓库。
+ *
+ * 路径是算出来的固定值，不接受任何请求参数 —— 这里没有「打开任意路径」的能力。
+ * 走 PowerShell 的 `Shell.Application.Explore`：直接在宿主进程里 execFile
+ * `explorer.exe` 在 Electron 下经常拉不起窗口（子进程被 job 对象回收太快）。
+ * @returns {Promise<Record<string, any>>}
+ */
+async function openAttachmentStore() {
+  const dir = attachmentStoreRoot()
+  if (!existsSync(dir)) return { ok: false, code: 'NOT_FOUND', error: '附件仓库目录不存在：' + dir }
+  const result = await callBin('open', { path: dir }, { timeoutMs: 20000 })
+  if (result && result.ok === true) return { ok: true, path: dir }
+  return {
+    ok: false,
+    code: (result && result.code) || 'OPEN_FAILED',
+    error: '打不开资源管理器：' + String((result && (result.error || result.code)) || '未知原因'),
+  }
+}
+
+/* ── HTTP ─────────────────────────────────────────────────────────────── */
+
+/**
+ * 只接受本插件自己页面的请求。
+ *
+ * DSH 的 Web 服务器明确不提供认证和来源策略，这一层必须由路由自己实现，
+ * 否则任何本机程序、以及任何网页发出的「简单请求」都能触发删除。
+ * @param {import('node:http').IncomingMessage} req
+ */
+function requireOwnPage(req) {
+  if (req.headers['x-dsh-session-bin'] !== '1') throw new Error('缺少插件请求标记')
+  const origin = req.headers.origin
+  if (typeof origin !== 'string' || origin === '' || origin === 'null') return
+  let host
+  try {
+    host = new URL(origin).host
+  } catch {
+    throw new Error('请求来源不合法')
+  }
+  const self = req.headers.host
+  if (typeof self === 'string' && self !== '' && host !== self) throw new Error('已拒绝跨站请求')
+}
+
+/**
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {Promise<Record<string, any>>}
+ */
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    let size = 0
+    let done = false
+    const chunks = []
+    const finish = (value) => {
+      if (done) return
+      done = true
+      resolve(value)
+    }
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) {
+        finish({})
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8').trim()
+      if (text === '') return finish({})
+      try {
+        const parsed = JSON.parse(text)
+        finish(parsed && typeof parsed === 'object' ? parsed : {})
+      } catch {
+        finish({})
+      }
+    })
+    req.on('error', () => finish({}))
+  })
+}
+
+/**
+ * @param {import('node:http').ServerResponse} res
+ * @param {number} status
+ * @param {Record<string, any>} body
+ */
+function sendJson(res, status, body) {
+  const text = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(Buffer.byteLength(text, 'utf8')),
+    'cache-control': 'no-store',
+  })
+  res.end(text)
+}
+
+/* ── 挂载 ─────────────────────────────────────────────────────────────── */
+
+/**
+ * @param {any} ctx 宿主插件上下文
+ */
+export function apply(ctx) {
+  // 先把数据目录定下来，再创建状态目录——否则可能建到错误的 home 下。
+  const ready = probeHome(ctx?.logger).catch(() => dshHome())
+  void ready.then(() => fsp.mkdir(recordsDir(), { recursive: true })).catch(() => {})
+
+  const mount = (path, handler) => ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: ROUTE + path,
+    handler: (req, res) => {
+      void (async () => {
+        try {
+          requireOwnPage(req)
+          await handler(req, res)
+        } catch (error) {
+          const message = String((error && error.message) || error)
+          if (!res.headersSent) sendJson(res, 400, { ok: false, error: message })
+          else res.end()
+        }
+      })()
+    },
+  }), 'dsh-session-bin: ' + path)
+
+  mount('/health', (req, res) => {
+    const home = dshHome()
+    sendJson(res, 200, {
+      ok: true,
+      plugin: name,
+      version: '0.2.1',
+      home,
+      homeResolved: resolvedHome !== null,
+      homeHasSessions: existsSync(join(home, 'sessions')),
+      retentionDays: RETENTION_DAYS,
+    })
+  })
+
+  mount('/list', async (req, res) => {
+    const swept = await withMutationLock(() => sweepExpired()).catch(() => ({ settled: 0, details: [] }))
+    const records = await listRecords()
+    const now = Date.now()
+    const entries = records
+      .slice()
+      .sort((a, b) => b.deletedAt - a.deletedAt)
+      .map((record) => ({
+        sid: record.sid,
+        title: record.title,
+        dir: record.dir,
+        deletedAt: record.deletedAt,
+        expiresAt: record.expiresAt,
+        daysLeft: Math.max(0, Math.ceil((record.expiresAt - now) / 86400000)),
+        inBin: !existsSync(record.dir),
+        files: record.movedFiles.length,
+      }))
+    sendJson(res, 200, { ok: true, entries, retentionDays: RETENTION_DAYS, swept: swept.settled })
+  })
+
+  mount('/analyze', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    const info = await analyze(ctx, String(body.sessionId || ''))
+    // 摘要列表只在宿主内部用于算归属，不发给页面；
+    // keptShared 保留（只含 id 与会话 id），页面要展示「哪些被保留了」。
+    const { attachmentIds, exclusiveIds, ...visible } = info
+    void attachmentIds
+    void exclusiveIds
+    sendJson(res, 200, visible)
+  })
+
+  mount('/delete', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    if (body.confirm !== true) return sendJson(res, 400, { ok: false, error: '缺少确认标记' })
+    const result = await withMutationLock(() => removeSession(ctx, String(body.sessionId || ''), String(body.title || '')))
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
+  mount('/restore', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    const result = await withMutationLock(() => restoreSession(ctx, String(body.sessionId || '')))
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
+  mount('/forget', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    if (body.confirm !== true) return sendJson(res, 400, { ok: false, error: '缺少确认标记' })
+    const result = await withMutationLock(() => forgetRecord(String(body.sessionId || '')))
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
+  // 手动释放：把某个会话从宿主内存里摘掉。
+  // 正常删除会自动做这件事，这个接口用于清理历史遗留的「幽灵」条目。
+  mount('/release', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    if (body.confirm !== true) return sendJson(res, 400, { ok: false, error: '缺少确认标记' })
+    const sid = String(body.sessionId || '')
+    const result = await withMutationLock(async () => releaseLiveSession(ctx, sid))
+    sendJson(res, 200, { ok: true, sessionId: sid, ...result })
+  })
+
+  mount('/cache', async (req, res) => {
+    const stats = await cacheStats()
+    sendJson(res, 200, { ok: true, path: cacheRoot(), ...stats })
+  })
+
+  mount('/cache/clear', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    if (body.confirm !== true) return sendJson(res, 400, { ok: false, error: '缺少确认标记' })
+    const result = await withMutationLock(() => clearCache())
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
+  // 附件仓库盘点：列出每个附件、大小、被哪些会话引用，以及谁是孤儿。
+  mount('/attachments', async (req, res) => {
+    const inventory = await attachmentInventory()
+    sendJson(res, inventory.ok ? 200 : 400, inventory)
+  })
+
+  // 把孤儿附件移进回收站。
+  mount('/attachments/clear-orphans', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    if (body.confirm !== true) return sendJson(res, 400, { ok: false, error: '缺少确认标记' })
+    const result = await withMutationLock(() => clearOrphans())
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
+  // 在资源管理器里打开附件仓库（路径固定，不接受参数）。
+  mount('/attachments/open', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const result = await openAttachmentStore()
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
+  // 启动后先跑一次到期清理，之后每 30 分钟一次。
+  const first = setTimeout(() => { withMutationLock(() => sweepExpired()).catch(() => {}) }, 15000)
+  if (first.unref) first.unref()
+  const timer = setInterval(() => { withMutationLock(() => sweepExpired()).catch(() => {}) }, SWEEP_INTERVAL_MS)
+  if (timer.unref) timer.unref()
+  ctx.effect(() => () => {
+    clearTimeout(first)
+    clearInterval(timer)
+  }, 'dsh-session-bin: sweep timer')
+}
+
+// 给离线测试用的出口：这些函数不碰网络，可以直接对临时目录跑。
+export const internals = {
+  analyze,
+  archiveRecord,
+  attachmentArtifacts,
+  attachmentInventory,
+  attachmentsOf,
+  cacheStats,
+  clearCache,
+  clearOrphans,
+  dshHome,
+  findSessionDirs,
+  forgetRecord,
+  listRecords,
+  openAttachmentStore,
+  probeHome,
+  readRecord,
+  releaseLiveSession,
+  removeSession,
+  restoreSession,
+  sharedAttachmentIds,
+  sweepExpired,
+  writeRecord,
+}
