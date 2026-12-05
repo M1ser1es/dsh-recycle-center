@@ -34,7 +34,7 @@
 
 ## 已知的安全边界
 
-- 插件的 HTTP 接口只接受带 `x-dsh-recyclebin: 1` 且 Origin/Host 同源的请求，
+- 插件的 HTTP 接口只接受带 `x-dsh-recycle-center: 1` 且 Origin/Host 同源的请求，
   但 DSH 的 Web 服务器本身没有鉴权——这也是插件必须自己把关的原因。
 - 路径全部来自插件自己算出的固定规则，不接受请求里的任意路径；
   记录里的 `movedFiles` 在恢复时会重新校验是否在允许的根目录内。

@@ -69,7 +69,7 @@
 界面上也会出现「N 个文件被写回」的提示。现在先释放、等落盘稳定再搬，
 正常情况下这条提示不会再出现。
 
-也可以手动触发：`POST /dsh-recyclebin/release`（`{sessionId, confirm:true}`），用来清理历史遗留的幽灵条目。
+也可以手动触发：`POST /dsh-recycle-center/release`（`{sessionId, confirm:true}`），用来清理历史遗留的幽灵条目。
 
 删除前先检查，任何一项不过就拒绝，**绝不退化成永久删除**：
 
@@ -156,7 +156,7 @@ C:\Users\你\.dsh\attachments\v1                          [打开文件夹]
 DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目录），所以子页面上只需要显示一个仓库路径；
 如果将来的 DSH 改成每个会话独立仓库，这个页面就需要把存储路径放到每一行的会话后面。
 
-对应接口：`GET /dsh-recyclebin/attachments`、`POST /dsh-recyclebin/attachments/clear-orphans`、`POST /dsh-recyclebin/attachments/open`。
+对应接口：`GET /dsh-recycle-center/attachments`、`POST /dsh-recycle-center/attachments/clear-orphans`、`POST /dsh-recycle-center/attachments/open`。
 
 ## 它明确不做的事
 
@@ -206,7 +206,7 @@ DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目
 2. 否则问宿主的 `@deepseek-ai/dsh-home-paths`（支持 DSH 的「显式配置」优先级）；
 3. 否则退回 `~/.dsh`。
 
-第 2、3 步之间用「谁真的有 `sessions/`」裁决，避免解析出一个空目录。解析失败不影响运行，会退回同步兜底。`GET /dsh-recyclebin/health` 会回报 `home`、`homeResolved`、`homeHasSessions` 三个字段，方便核对插件看到的是不是 DSH 真正在用的目录。
+第 2、3 步之间用「谁真的有 `sessions/`」裁决，避免解析出一个空目录。解析失败不影响运行，会退回同步兜底。`GET /dsh-recycle-center/health` 会回报 `home`、`homeResolved`、`homeHasSessions` 三个字段，方便核对插件看到的是不是 DSH 真正在用的目录。
 
 ## 安装与卸载
 

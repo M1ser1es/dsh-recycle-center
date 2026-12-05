@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
     const NativeModal = primitives && primitives.Modal ? primitives.Modal : null
 
     const h = React.createElement
-    const API = '/dsh-recyclebin'
+    const API = '/dsh-recycle-center'
     const NS = 'dsh-recycle-center'
     const PANEL_ID = 'recyclebin'
 
@@ -47,7 +47,7 @@ window.__ModuleLoader__.load({
       const init = {
         method: body === null ? 'GET' : 'POST',
         credentials: 'same-origin',
-        headers: { 'x-dsh-recyclebin': '1' },
+        headers: { 'x-dsh-recycle-center': '1' },
       }
       if (body !== null) {
         init.headers['content-type'] = 'application/json'

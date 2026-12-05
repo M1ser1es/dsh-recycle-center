@@ -9,13 +9,17 @@
 
 ## [0.4.2] - 2026-12-06
 
-### 修复
-- README 顶部的标题还是 `dsh-recyclebin`，npm 页面渲染的就是这一行，
-  导致包名改了、页面标题却没变。现已改为 `dsh-recycle-center`。
-- 同步了 `index.js` / `client.js` 的文件头注释与导出的插件名。
+### 变更（不兼容）
+- **HTTP 路由与请求头同步改名**：
+  `/dsh-recyclebin/*` → `/dsh-recycle-center/*`，
+  `x-dsh-recyclebin` → `x-dsh-recycle-center`。
 
-> HTTP 路由 `/dsh-recyclebin` 与请求头 `x-dsh-recyclebin` **保持原样**——
-> 它们是宿主与浏览器两半之间的内部契约，改名会导致已安装版本不兼容。
+  宿主半与浏览器半必须**同一个版本**。升级后请**重启 DSH**；
+  如果只换了其中一半，旧页面会朝旧地址发请求，点删除会 404。
+
+- README 顶部标题从 `dsh-recyclebin` 改为 `dsh-recycle-center`
+  （npm 页面渲染的就是这一行，之前只改了包名没改标题）。
+- `index.js` / `client.js` 的文件头注释与导出的插件名同步。
 
 ## [0.4.1] - 2026-12-06
 

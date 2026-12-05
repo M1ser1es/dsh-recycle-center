@@ -37,7 +37,7 @@ export const name = 'dsh-recycle-center'
 /** 只要 Web 服务器；其余服务用 ctx.get 取，取不到就明确拒绝而不是猜。 */
 export const inject = ['webServer']
 
-const ROUTE = '/dsh-recyclebin'
+const ROUTE = '/dsh-recycle-center'
 const RETENTION_DAYS = 7
 const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
 const SWEEP_INTERVAL_MS = 30 * 60 * 1000
@@ -100,7 +100,7 @@ async function probeHome(logger) {
   const explicit = envHome()
   if (explicit !== '') {
     resolvedHome = explicit
-    try { logger?.info?.(`dsh-recyclebin: home = ${resolvedHome}（来自 DSH_HOME）`) } catch { /* ignore */ }
+    try { logger?.info?.(`dsh-recycle-center: home = ${resolvedHome}（来自 DSH_HOME）`) } catch { /* ignore */ }
     return resolvedHome
   }
 
@@ -117,7 +117,7 @@ async function probeHome(logger) {
   candidates.push(join(homedir(), '.dsh'))
 
   resolvedHome = pickHome([...new Set(candidates)])
-  try { logger?.info?.(`dsh-recyclebin: home = ${resolvedHome}`) } catch { /* ignore */ }
+  try { logger?.info?.(`dsh-recycle-center: home = ${resolvedHome}`) } catch { /* ignore */ }
   return resolvedHome
 }
 
@@ -178,13 +178,13 @@ async function migrateLegacyState(logger) {
     if (existsSync(next) || !existsSync(prev)) return
     await fsp.rename(prev, next)
     try {
-      logger?.info?.('dsh-recyclebin: 数据目录已从 session-bin 迁移到 recyclebin')
+      logger?.info?.('dsh-recycle-center: 数据目录已从 session-bin 迁移到 recyclebin')
     } catch {
       // 日志失败不影响迁移结果
     }
   } catch (error) {
     try {
-      logger?.warn?.('dsh-recyclebin: 数据目录迁移失败，继续使用旧目录：' + String((error && error.message) || error))
+      logger?.warn?.('dsh-recycle-center: 数据目录迁移失败，继续使用旧目录：' + String((error && error.message) || error))
     } catch {
       // ignore
     }
@@ -1615,7 +1615,7 @@ async function openAttachmentStore() {
  * @param {import('node:http').IncomingMessage} req
  */
 function requireOwnPage(req) {
-  if (req.headers['x-dsh-recyclebin'] !== '1') throw new Error('缺少插件请求标记')
+  if (req.headers['x-dsh-recycle-center'] !== '1') throw new Error('缺少插件请求标记')
   const origin = req.headers.origin
   if (typeof origin !== 'string' || origin === '' || origin === 'null') return
   let host
@@ -1708,7 +1708,7 @@ export function apply(ctx) {
         }
       })()
     },
-  }), 'dsh-recyclebin: ' + path)
+  }), 'dsh-recycle-center: ' + path)
 
   mount('/health', (req, res) => {
     const home = dshHome()
@@ -1832,7 +1832,7 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     clearTimeout(first)
     clearInterval(timer)
-  }, 'dsh-recyclebin: sweep timer')
+  }, 'dsh-recycle-center: sweep timer')
 }
 
 // 给离线测试用的出口：这些函数不碰网络，可以直接对临时目录跑。
