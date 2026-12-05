@@ -871,6 +871,26 @@ async function removeSession(ctx, sid, title) {
   if (info.cacheExists) targets.push(info.cache)
   targets.push(...artifacts)
 
+  // 先释放宿主内存里的会话实例，**再**搬文件。
+  //
+  // 顺序很关键：释放会触发投影缓存把最终 checkpoint 落盘，而落盘目标正是
+  // `storages/session_projcache/sessions/<sid>.json`。如果先搬后释放，
+  // 刚搬走的索引会被写回原位，回收站里就会多出一份同名副本。
+  //
+  // 释放成功时 DSH 自己会广播 session/disposed → api-session/removed，
+  // 页面那一行自动消失；释放不掉时补发一条同名广播兜底。
+  const release = releaseLiveSession(ctx, sid)
+  if (!release.released) {
+    try {
+      ctx.emit('api-session/removed', sid)
+    } catch {
+      // 某些组合里这个事件没有订阅方，忽略
+    }
+  }
+
+  // 等这次落盘稳定下来再动手，避免搬完之后又被写回。
+  const settled = await waitForFileSettle(info.cacheExists ? info.cache : null)
+
   const moved = await callBin('recycle', { paths: targets })
   const rows = moved && Array.isArray(moved.results) ? moved.results : []
   const byPath = new Map(rows.map((row) => [row.path, row]))
@@ -887,27 +907,10 @@ async function removeSession(ctx, sid, title) {
     return { ok: false, code: 'RECYCLE_FAILED', error: '没能全部移进回收站，已尽量保持原样：' + detail }
   }
 
-  // 释放宿主内存里的会话实例。
-  //
-  // 删除一个「还开着」的会话时，我们摘了工作区名单、搬走了文件，但宿主进程里
-  // 那个会话实例还在。页面拿到的列表仍然包含它，它又不属于任何工作区，
-  // 于是被侧栏归到「未分组」里，看起来像是删除失败。
-  //
-  // 释放成功时 DSH 自己会广播 session/disposed → api-session/removed，
-  // 页面那一行自动消失；释放不掉时补发一条同名广播兜底。
-  const release = releaseLiveSession(ctx, sid)
-  if (!release.released) {
-    try {
-      ctx.emit('api-session/removed', sid)
-    } catch {
-      // 某些组合里这个事件没有订阅方，忽略
-    }
-  }
-
-  // 释放会触发投影缓存的最终 checkpoint —— 它可能把刚搬走的
-  // `storages/session_projcache/sessions/<sid>.json` 又写回原路径。
-  // 这里补一轮检查：复活了就再搬一次，把实际搬走的路径并进 movedFiles。
+  // 兜底：万一落盘比等待更慢，再补搬一次。只统计「意料之外」的复活，
+  // 索引文件被重写属于预期内的时序，不再报给用户。
   const extraMoved = await recycleResurrected(targets)
+  const unexpected = extraMoved.filter((path) => path !== info.cache)
 
   const now = Date.now()
   const record = {
@@ -950,7 +953,9 @@ async function removeSession(ctx, sid, title) {
     workspaceId: record.workspaceId,
     expiresAt: record.expiresAt,
     movedFiles: record.movedFiles.length,
-    movedAfterRelease: extraMoved.length,
+    movedAfterRelease: unexpected.length,
+    indexRebuilt: extraMoved.includes(info.cache),
+    flushSettled: settled,
     attachments: {
       referencedIds: ids.length,
       movedIds: exclusive.length,
@@ -962,6 +967,38 @@ async function removeSession(ctx, sid, title) {
     releaseReason: release.reason,
     recorded,
     warning: recorded ? undefined : '文件已进回收站，但删除记录没写成功，界面上不会出现「恢复」入口；需要时可以去 Windows 回收站手动还原。',
+  }
+}
+
+/**
+ * 等一个文件「不再变化」再动手。
+ *
+ * 释放会话会让投影缓存把最终 checkpoint 写回 `session_projcache`，
+ * 这是节流写回，可能比 release 调用晚一点落地。这里连采样两次相同的
+ * mtime+size 才算稳定；文件还不存在时先给它一点出现的时间。
+ *
+ * @param {string | null} path 要观察的文件；null 表示没有这个文件，直接返回
+ * @param {{ timeoutMs?: number, intervalMs?: number }} [options]
+ * @returns {Promise<boolean>} 是否在超时前稳定
+ */
+async function waitForFileSettle(path, options = {}) {
+  if (typeof path !== 'string' || path === '') return true
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 1500
+  const intervalMs = Number(options.intervalMs) > 0 ? Number(options.intervalMs) : 150
+  const started = Date.now()
+  let last = null
+  for (;;) {
+    let stamp
+    try {
+      const stat = await fsp.stat(path)
+      stamp = stat.mtimeMs + ':' + stat.size
+    } catch {
+      stamp = 'missing'
+    }
+    if (last !== null && stamp === last && stamp !== 'missing') return true
+    last = stamp
+    if (Date.now() - started > timeoutMs) return false
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
   }
 }
 
@@ -1678,7 +1715,7 @@ export function apply(ctx) {
     sendJson(res, 200, {
       ok: true,
       plugin: name,
-      version: '0.3.0',
+      version: '0.3.1',
       home,
       homeResolved: resolvedHome !== null,
       homeHasSessions: existsSync(join(home, 'sessions')),
