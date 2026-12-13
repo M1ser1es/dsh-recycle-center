@@ -271,9 +271,12 @@ dsh plugin add ./dsh-recycle-center
 提交前至少跑一遍：
 
 ```bash
-node --check index.js
-node --check client.js
+npm run check    # 五个文件的语法检查
+npm test         # 单元测试（附件归属判定、路径安全、记录读写）
 ```
+
+测试不需要 DSH 环境：它在临时目录里造会话和附件，跑完自己消失。
+外层的 `tests/` 不会被发布到 npm（`files` 白名单里没有它）。
 
 再实际删一个不重要的会话，确认能恢复。
 

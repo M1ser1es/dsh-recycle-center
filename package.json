@@ -22,6 +22,10 @@
     "windows"
   ],
   "main": "index.js",
+  "scripts": {
+    "check": "node --check index.js && node --check client.js && node --check lib/bin.js && node --check lib/logtext.js && node --check lib/safety.js",
+    "test": "node --test"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js"

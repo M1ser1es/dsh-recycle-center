@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # 插件是 Windows 专用的（回收站 API），测试也放在 Windows 上跑，
+    # 避免「在 Linux 上过了、在用户机器上挂」这种假绿灯。
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 语法检查
+        run: npm run check
+
+      - name: 单元测试
+        run: npm test
