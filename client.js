@@ -105,6 +105,8 @@ window.__ModuleLoader__.load({
       '.dsb-verdict.ok{background:rgba(60,160,110,.14);color:var(--dsw-alias-label-primary)}',
       '.dsb-verdict.warn{background:rgba(200,150,40,.16);color:var(--dsw-alias-label-primary)}',
       '.dsb-verdict.bad{background:rgba(214,72,60,.14);color:var(--dsw-alias-state-error-primary)}',
+      '.dsb-rollback{margin:6px 0 0;padding-left:18px;font-size:12.5px;color:var(--dsw-alias-label-secondary)}',
+      '.dsb-recovery-list{max-height:38vh;overflow:auto;margin:10px 0 0;padding-left:18px;font-size:12.5px;color:var(--dsw-alias-label-secondary)}',
       '.dsb-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}',
       '.dsb-btn{height:30px;padding:0 14px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:inherit;font:inherit;cursor:pointer}',
       '.dsb-btn:disabled{opacity:.45;cursor:not-allowed}',
@@ -149,7 +151,23 @@ window.__ModuleLoader__.load({
       '.dsb-att-meta{flex:1.2;min-width:0;color:var(--dsw-alias-label-tertiary);word-break:break-all}',
       '.dsb-att-size{flex:0 0 84px;text-align:right;color:var(--dsw-alias-label-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums}',
       '.dsb-footrow.secondary{border-top:0;padding-top:0;margin-top:10px}',
+      '.dsb-toast{position:fixed;right:20px;bottom:20px;z-index:1500;max-width:380px;padding:11px 15px;border-radius:10px;background:rgba(214,164,52,.96);color:#1c1404;font-size:13px;line-height:1.5;box-shadow:0 12px 32px rgba(0,0,0,.35);animation:dsb-toast-in .18s ease-out}',
+      '@keyframes dsb-toast-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}',
     ].join('\n')
+
+    /**
+     * 右下角黄色提示：上次删除被中断，启动时已补完。
+     * 6 秒后自动消失；不依赖宿主的 toast 接口，各版本行为一致。
+     */
+    function showRecoveryToast() {
+      if (typeof document === 'undefined') return
+      const el = document.createElement('div')
+      el.className = 'dsb-toast'
+      el.setAttribute('role', 'status')
+      el.textContent = '上次删除会话时进程被意外中断，已重新完成删除'
+      document.body.appendChild(el)
+      setTimeout(() => { el.remove() }, 6000)
+    }
 
     function ensureStyle() {
       if (typeof document === 'undefined') return
@@ -304,8 +322,12 @@ window.__ModuleLoader__.load({
         setError(null)
         callHost('/delete', { sessionId: request.sessionId, title: request.title, confirm: true })
           .then((payload) => setDone(payload))
-          .catch((reason) => setError(String(reason.message || reason)))
-          .finally(() => setBusy(false))
+          .catch((reason) => {
+          const payload = reason && reason.payload ? reason.payload : null
+          setError(payload && payload.rollback
+            ? { message: String(reason.message || reason), rollback: payload.rollback }
+            : String(reason.message || reason))
+        })          .finally(() => setBusy(false))
       }
 
       const body = []
@@ -336,7 +358,16 @@ window.__ModuleLoader__.load({
       } else {
         body.push(h('p', { key: 'title', className: 'dsb-title' }, '删除这个对话？'))
         body.push(h('p', { key: 'sub', className: 'dsb-sub' }, request.title))
-        if (error !== null) body.push(h('div', { key: 'err', className: 'dsb-verdict bad' }, error))
+        if (error !== null) {
+          const message = typeof error === 'string' ? error : error.message
+          body.push(h('div', { key: 'err', className: 'dsb-verdict bad' }, message))
+          const rollback = typeof error === 'string' ? null : error.rollback
+          if (rollback !== null && rollback !== undefined && Array.isArray(rollback.failed) && rollback.failed.length > 0) {
+            body.push(h('ul', { key: 'rollback', className: 'dsb-rollback' },
+              rollback.failed.map((row, index) => h('li', { key: String(index) },
+                String(row.name || row.path || '') + '：' + String(row.reason || '原因未知')))))
+          }
+        }
         if (info === null && error === null) body.push(h('p', { key: 'load', className: 'dsb-sub' }, '正在读取…'))
         if (info !== null) {
           body.push(h('div', { key: 'dir', className: 'dsb-row' },
@@ -729,12 +760,80 @@ window.__ModuleLoader__.load({
           }, attachBusy ? '检查中…' : attachSummary === null ? '检查' : '重新检查')))
     }
 
+    /* ── 启动补完：自动搬失败时，交给用户手动处理 ──────────────────── */
+
+    function RecoveryDialog({ recoveryStore }) {
+      const data = React.useSyncExternalStore(recoveryStore.subscribe, recoveryStore.getSnapshot)
+      if (data === null) return null
+      return h(RecoveryBody, { key: 'recovery', data, recoveryStore })
+    }
+
+    function RecoveryBody({ data, recoveryStore }) {
+      const [blocked, setBlocked] = React.useState(data)
+      const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState(null)
+      const cardRef = React.useRef(null)
+
+      const files = []
+      for (const entry of blocked) {
+        for (const file of entry.files) files.push(file)
+      }
+
+      const close = () => { if (!busy) recoveryStore.close() }
+      useFocusTrap(cardRef, close)
+
+      // 忽略：放弃这次删除，宿主会把清单当临时文件删掉
+      const ignore = () => {
+        setBusy(true)
+        setError(null)
+        callHost('/recovery/ignore', {})
+          .then(() => recoveryStore.close())
+          .catch((reason) => setError(String(reason.message || reason)))
+          .finally(() => setBusy(false))
+      }
+
+      // 已删除：重新核对清单上的文件是否还在原位，还在的留在列表里
+      const confirmDone = () => {
+        setBusy(true)
+        setError(null)
+        callHost('/recovery/retry', {})
+          .then((payload) => {
+            const next = Array.isArray(payload.blocked) ? payload.blocked : []
+            if (next.length === 0) {
+              recoveryStore.close()
+              return
+            }
+            setBlocked(next)
+          })
+          .catch((reason) => setError(String(reason.message || reason)))
+          .finally(() => setBusy(false))
+      }
+
+      return h('div', { className: 'dsb-overlay' },
+        h('div', { className: 'dsb-card wide', role: 'dialog', 'aria-modal': 'true', ref: cardRef },
+          h('p', { className: 'dsb-title' }, '上次删除没有完成'),
+          h('p', { className: 'dsb-sub' },
+            '上次删除会话时进程被意外中断，未能将下列文件移进回收站，需手动操作。'),
+          h('ul', { className: 'dsb-recovery-list' },
+            files.map((file, index) => h('li', { key: String(index), title: String(file.path || '') }, String(file.name || file.path || '')))),
+          error !== null
+            ? h('div', { className: 'dsb-verdict bad', style: { marginTop: 10 } }, error)
+            : null,
+          h('p', { className: 'dsb-sub', style: { marginTop: 10 } },
+            '在文件资源管理器里把这些文件移进回收站后点「已删除」重新核对；点「忽略」则放弃这次删除。'),
+          h('div', { className: 'dsb-foot' },
+            h('button', { type: 'button', className: 'dsb-btn', disabled: busy, onClick: ignore }, '忽略'),
+            h('button', { type: 'button', className: 'dsb-btn danger', disabled: busy, onClick: confirmDone },
+              busy ? '核对中…' : '已删除'))))
+    }
+
     /* ── 挂载 ──────────────────────────────────────────────────────── */
 
     function apply(ctx) {
       ensureStyle()
       const purgeStore = createStore()
       const attachmentsStore = createStore()
+      const recoveryStore = createStore()
       const slots = ctx.slots
 
       // 左侧边栏的一项：图标 + 标题，和「插件」「自动化任务」同级。
@@ -773,6 +872,32 @@ window.__ModuleLoader__.load({
         id: 'recyclebin-attachments',
         inject: () => ({ attachmentsStore }),
       }, AttachmentsDialog))
+
+      slots.inject('shell.overlay', () => slots.register({
+        name: 'shell.overlay',
+        id: 'recyclebin-recovery',
+        inject: () => ({ recoveryStore }),
+      }, RecoveryDialog))
+
+      // 启动补完删除：界面加载后拉一次。
+      //   自动搬仍有残留 → 弹窗让用户手动处理
+      //   全部补完       → 右下角提示 6 秒
+      void (async () => {
+        try {
+          const payload = await callHost('/recovery', null)
+          const blocked = payload && Array.isArray(payload.blocked) ? payload.blocked : []
+          if (blocked.length > 0) {
+            recoveryStore.open(blocked)
+            return
+          }
+          const recovery = payload ? payload.recovery : null
+          if (recovery === null || recovery === undefined || recovery.count <= 0) return
+          showRecoveryToast()
+          await callHost('/recovery/ack', {})
+        } catch {
+          // 拿不到就算了，这只是提示，不影响功能
+        }
+      })()
     }
 
     return { name: NS, inject: ['slots'], apply }

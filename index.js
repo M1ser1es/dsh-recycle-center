@@ -50,6 +50,23 @@ const MAX_SCAN_SESSIONS = 300
 /** 附件盘点一次最多回给页面多少条（超出只报总数）。 */
 const MAX_REPORTED_ATTACHMENTS = 500
 
+/**
+ * 最近一次「启动补完删除」的结果，供界面弹提示用。
+ * null 表示这次启动没有需要补的清单。
+ * @type {{ at: number, count: number, titles: string[] } | null}
+ */
+let lastRecovery = null
+
+/**
+ * 补搬失败、等待用户手动处理的清单。
+ * 每项：{ sid, title, files: [{ path, name }] }
+ * @type {Array<{ sid: string, title: string, files: Array<{ path: string, name: string }> }>}
+ */
+let recoveryBlocked = []
+
+/** 启动补完的任务句柄：/recovery 要等它结束再回，避免界面抢在补完之前拿到 null。 */
+let recoveryDone = Promise.resolve()
+
 /* ── 路径 ─────────────────────────────────────────────────────────────── */
 
 /**
@@ -159,6 +176,95 @@ function stateRoot() {
 /** 7 天内的记录，每条一个文件。 */
 function recordsDir() {
   return join(stateRoot(), 'records')
+}
+
+/**
+ * 待办清单目录：删除前写下「打算删什么」，删除成功后作为临时文件删掉。
+ *
+ * 它和 `records/` 的分工：
+ *   pending/  意图（还没删完）
+ *   records/  结果（已删完，7 天内可恢复）
+ */
+function pendingDir() {
+  return join(stateRoot(), 'pending')
+}
+
+/** 某个会话的清单文件路径（由 sid 推导，不接受外部拼接）。 */
+function manifestPath(sid) {
+  return join(pendingDir(), sid + '.json')
+}
+
+/**
+ * 原子地写一份清单。
+ *
+ * 先写 `<sid>.json.tmp-<pid>`，再 rename 到正式名字。同一分区内的 rename 是
+ * 原子的：任何时刻读到的要么是完整清单，要么根本没有清单，不会出现半截 JSON。
+ *
+ * @param {Record<string, any>} manifest
+ * @returns {Promise<void>}
+ */
+async function writeManifest(manifest) {
+  if (!isSafeSessionId(manifest.sid)) throw new Error('会话 id 不合法')
+  await fsp.mkdir(pendingDir(), { recursive: true })
+  const target = manifestPath(manifest.sid)
+  const tmp = target + '.tmp-' + process.pid
+  await fsp.writeFile(tmp, JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+  await fsp.rename(tmp, target)
+}
+
+/**
+ * 删除清单。
+ *
+ * 清单是插件自己的临时文件（内容是路径和 id，不含对话正文），不属于用户数据，
+ * 所以不走回收站。只删 `<pending>/<sid>.json` 这一个普通文件：
+ * 路径由 sid 推导，不扫目录、不递归、不跟随链接。
+ *
+ * 删不掉也不影响删除结果——下次启动扫描会再清一次。
+ *
+ * @param {string} sid
+ * @returns {Promise<boolean>}
+ */
+async function disposeManifest(sid) {
+  if (!isSafeSessionId(sid)) return false
+  const target = manifestPath(sid)
+  try {
+    const stat = await fsp.lstat(target)
+    if (stat.isSymbolicLink() || !stat.isFile()) return false
+  } catch {
+    return true
+  }
+  try {
+    await fsp.unlink(target)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 清单里的路径必须落在允许的三个根目录下，越界的一律丢弃。
+ *
+ * 这是「清单被篡改」时唯一的防线：不信任清单内容，只信任路径是否在范围内。
+ *
+ * @param {unknown} paths
+ * @param {string[]} [roots]
+ * @returns {string[]}
+ */
+function filterManifestPaths(paths, roots) {
+  if (!Array.isArray(paths)) return []
+  const allowed = Array.isArray(roots) && roots.length > 0
+    ? roots
+    : [sessionsRoot(), join(dshHome(), 'storages', 'session_projcache'), join(dshHome(), 'attachments', 'v1')]
+  const seen = new Set()
+  const kept = []
+  for (const path of paths) {
+    if (typeof path !== 'string' || path === '') continue
+    if (!allowed.some((root) => isInside(root, path))) continue
+    if (seen.has(path)) continue
+    seen.add(path)
+    kept.push(path)
+  }
+  return kept
 }
 
 /**
@@ -823,6 +929,203 @@ function mb(bytes) {
   return (Math.round((value / 1048576) * 10) / 10) + ' MB'
 }
 
+/**
+ * 回滚：把已经搬进回收站的文件逐个还原回原位。
+ *
+ * 没搬动的文件不碰；还原失败的逐条带原因返回，交给界面展示。
+ *
+ * @param {Array<{ path?: string, ok?: boolean }>} rows callBin('recycle') 的结果
+ * @returns {Promise<{ restored: string[], failed: Array<{ path: string, name: string, reason: string }> }>}
+ */
+async function rollbackRecycle(rows) {
+  const restored = []
+  const failed = []
+  for (const row of rows) {
+    if (row === null || typeof row !== 'object' || row.ok !== true) continue
+    const path = String(row.path || '')
+    if (path === '') continue
+    if (existsSync(path)) {
+      restored.push(path)
+      continue
+    }
+
+    const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
+    let result = null
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      result = await callBin('restore', { name: basename(path), location: parent })
+      if (result && result.ok === true && existsSync(path)) break
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    if (existsSync(path)) {
+      restored.push(path)
+      continue
+    }
+
+    // 还原失败的现场判断：最常见的是目标位置已被同名条目占住
+    let reason = String((result && (result.reason || result.error)) || '')
+    if (reason === '') {
+      if (result && result.code === 'NOT_IN_BIN') reason = '回收站里找不到它（可能已被清空或手动还原）'
+      else if (result && result.code === 'NO_RESTORE_VERB') reason = '系统没有提供「还原」动作（界面语言可能不受支持）'
+      else reason = '系统没有完成还原（原因未知）'
+    }
+    failed.push({ path, name: basename(path), reason })
+  }
+  return { restored, failed }
+}
+
+/**
+ * 读回一份待办清单；不存在、损坏或 sid 对不上都返回 null。
+ *
+ * @param {string} sid
+ * @returns {Promise<Record<string, any> | null>}
+ */
+async function readManifest(sid) {
+  if (!isSafeSessionId(sid)) return null
+  try {
+    const manifest = JSON.parse(await fsp.readFile(manifestPath(sid), 'utf8'))
+    if (manifest === null || typeof manifest !== 'object' || manifest.sid !== sid) return null
+    return manifest
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 收尾一次补完的删除：摘工作区 → 补写记录 → 删清单。
+ *
+ * 记录没写成时返回 false 并保留清单，下次启动还能再补。
+ *
+ * @param {any} ctx
+ * @param {string} sid
+ * @param {Record<string, any>} manifest
+ * @param {string[]} paths 已过滤的路径清单
+ * @param {any} [logger]
+ * @returns {Promise<boolean>}
+ */
+async function finalizeManifest(ctx, sid, manifest, paths, logger) {
+  // 崩溃可能发生在「摘除工作区」之前：补完删除后把它从名单里摘掉，
+  // 否则侧边栏会留下一个文件已经不存在的条目。
+  try {
+    const ws = ctx ? workspaceOf(ctx, sid) : null
+    if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sid)) {
+      await ws.detachSession(sid)
+    }
+  } catch {
+    // 摘不掉不影响文件已经在回收站里的事实
+  }
+
+  if ((await readRecord(sid)) === null) {
+    const record = {
+      version: RECORD_VERSION,
+      sid,
+      title: String(manifest.title || sid).slice(0, 200),
+      dir: typeof manifest.dir === 'string' ? manifest.dir : '',
+      movedFiles: paths,
+      workspaceId: typeof manifest.workspaceId === 'string' ? manifest.workspaceId : null,
+      beforeSid: typeof manifest.beforeSid === 'string' ? manifest.beforeSid : null,
+      deletedAt: Number(manifest.deletedAt) || Date.now(),
+      expiresAt: Number(manifest.expiresAt) || Date.now() + RETENTION_MS,
+      attempts: 0,
+      attachments: normalizeRecordAttachments(manifest.attachments),
+    }
+    try {
+      await writeRecord(record)
+    } catch {
+      try {
+        logger?.warn?.('dsh-recycle-center: 补写记录失败，保留清单 ' + sid)
+      } catch {
+        // ignore
+      }
+      return false
+    }
+  }
+
+  await disposeManifest(sid)
+  return true
+}
+
+/**
+ * 启动时收尾：扫描上一次中断留下的清单。
+ *
+ * 没有清单时只做一次 readdir，开销可以忽略；有清单才动文件，而且只动清单里
+ * 那些「仍在原位」的路径——已经在回收站里的不会再搬一次。
+ *
+ * 崩溃可能发生在「摘除工作区」之前，所以补完之后还要把会话从工作区名单里摘掉，
+ * 否则侧边栏会留下一个文件已经不存在的条目。
+ *
+ * @param {any} ctx 宿主插件上下文（可为 null，测试时用）
+ * @param {any} [logger]
+ * @returns {Promise<{ count: number, items: Array<{ sid: string, title: string }> }>}
+ */
+async function recoverInterrupted(ctx, logger) {
+  let names
+  try {
+    names = await fsp.readdir(pendingDir())
+  } catch {
+    return { count: 0, items: [] }
+  }
+
+  const roots = [sessionsRoot(), join(dshHome(), 'storages', 'session_projcache'), join(dshHome(), 'attachments', 'v1')]
+  const items = []
+  const blocked = []
+
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const sid = name.slice(0, -'.json'.length)
+    if (!isSafeSessionId(sid)) continue
+
+    const file = join(pendingDir(), name)
+    let manifest = null
+    try {
+      manifest = JSON.parse(await fsp.readFile(file, 'utf8'))
+    } catch {
+      manifest = null
+    }
+
+    // 解析失败 / sid 对不上：内容不可信，直接当临时文件删掉，不按它执行任何路径
+    if (manifest === null || typeof manifest !== 'object' || manifest.sid !== sid) {
+      await disposeManifest(sid)
+      continue
+    }
+
+    const paths = filterManifestPaths(manifest.paths, roots)
+    const remaining = paths.filter((path) => existsSync(path))
+    if (remaining.length > 0) {
+      await callBin('recycle', { paths: remaining })
+    }
+
+    // 自动补搬之后仍有残留 → 不再静默重试，交给界面的处理弹窗让用户手动搬
+    const left = paths.filter((path) => existsSync(path))
+    if (left.length > 0) {
+      blocked.push({
+        sid,
+        title: String(manifest.title || sid),
+        files: left.map((path) => ({ path, name: basename(path) })),
+      })
+      try {
+        logger?.warn?.('dsh-recycle-center: 补搬失败，等待用户处理 ' + sid)
+      } catch {
+        // 日志失败不影响后续
+      }
+      continue
+    }
+
+    const finished = await finalizeManifest(ctx, sid, manifest, paths, logger)
+    if (!finished) continue
+    items.push({ sid, title: String(manifest.title || sid) })
+  }
+
+  recoveryBlocked = blocked
+  if (items.length > 0) {
+    lastRecovery = {
+      at: Date.now(),
+      count: items.length,
+      titles: items.slice(0, 5).map((item) => item.title),
+    }
+  }
+  return { count: items.length, items, blocked }
+}
+
 /* ── 删除 ─────────────────────────────────────────────────────────────── */
 
 /**
@@ -852,24 +1155,53 @@ async function removeSession(ctx, sid, title) {
   const artifacts = []
   for (const id of exclusive) artifacts.push(...await attachmentArtifacts(id))
 
-  // 先摘名单，再搬文件。顺序是刻意的：
-  //   摘名单失败 → 什么都没动，直接报错；
-  //   搬文件失败 → 用 attachSession 挂回去，这一步是 DSH 自己的接口，可靠。
+  // 全部要搬走的东西：会话目录 + 索引文件 + 只属于它的附件产物
+  const targets = [info.dir]
+  if (info.cacheExists) targets.push(info.cache)
+  targets.push(...artifacts)
+
   const ws = workspaceOf(ctx, sid)
+  const startedAt = Date.now()
+
+  // ① 先写清单：这是「我打算删这些」的凭据。
+  //
+  // 之后任何一步崩溃（摘名单、搬文件、写记录），下次启动都能靠它补完。
+  // 清单是临时文件，删除成功、记录写成功之后才会被删掉。
+  const manifest = {
+    version: RECORD_VERSION,
+    state: 'pending',
+    sid,
+    title: String(title || sid).slice(0, 200),
+    dir: info.dir,
+    workspaceId: ws ? String(ws.id) : null,
+    beforeSid: info.beforeSid,
+    deletedAt: startedAt,
+    expiresAt: startedAt + RETENTION_MS,
+    paths: targets,
+    attachments: {
+      referenced: ids.length,
+      movedIds: exclusive.slice(),
+      movedArtifacts: artifacts.length,
+      keptShared,
+    },
+  }
+  try {
+    await writeManifest(manifest)
+  } catch (error) {
+    return { ok: false, code: 'MANIFEST_FAILED', error: '写不下删除清单，未做任何改动：' + String((error && error.message) || error) }
+  }
+
+  // ② 摘名单。失败 → 什么都没动，删掉清单直接报错。
   let detached = false
   if (ws) {
     try {
       await ws.detachSession(sid)
       detached = true
     } catch (error) {
+      await disposeManifest(sid)
       return { ok: false, code: 'DETACH_FAILED', error: '从工作区名单里摘除失败，未做任何移动：' + String((error && error.message) || error) }
     }
   }
-
-  // 全部要搬走的东西：会话目录 + 索引文件 + 只属于它的附件产物
-  const targets = [info.dir]
-  if (info.cacheExists) targets.push(info.cache)
-  targets.push(...artifacts)
 
   // 先释放宿主内存里的会话实例，**再**搬文件。
   //
@@ -901,14 +1233,20 @@ async function removeSession(ctx, sid, title) {
   const failed = targets.filter((path) => !(byPath.get(path) && byPath.get(path).ok))
 
   if (failed.length > 0) {
-    // 只把确实还在原位的文件挂回去，避免留下指向空目录的幽灵条目。
+    // 回滚：把已经搬进去的逐个还原回原位，没搬的保持不动。
+    const rollback = await rollbackRecycle(rows)
+    // 会话目录回到原位了才挂回工作区，避免留下指向空目录的幽灵条目。
     if (detached && ws && existsSync(info.dir)) {
       try { await ws.attachSession(sid) } catch { /* 下面会如实说明 */ }
     }
+    await disposeManifest(sid)
     const detail = failed
       .map((path) => basename(path) + '：' + String((byPath.get(path) && (byPath.get(path).error || byPath.get(path).code)) || '未知原因'))
       .join('；')
-    return { ok: false, code: 'RECYCLE_FAILED', error: '没能全部移进回收站，已尽量保持原样：' + detail }
+    const head = rollback.failed.length === 0
+      ? '没能全部移进回收站，已完整回滚到删除前：'
+      : '没能全部移进回收站，回滚时有 ' + rollback.failed.length + ' 个文件没能还原：'
+    return { ok: false, code: 'RECYCLE_FAILED', error: head + detail, rollback }
   }
 
   // 兜底：万一落盘比等待更慢，再补搬一次。只统计「意料之外」的复活，
@@ -916,7 +1254,6 @@ async function removeSession(ctx, sid, title) {
   const extraMoved = wasLive ? await recycleResurrected(targets) : []
   const unexpected = extraMoved.filter((path) => path !== info.cache)
 
-  const now = Date.now()
   const record = {
     version: RECORD_VERSION,
     sid,
@@ -925,8 +1262,8 @@ async function removeSession(ctx, sid, title) {
     movedFiles: [...new Set([...targets, ...extraMoved])],
     workspaceId: ws ? String(ws.id) : null,
     beforeSid: info.beforeSid,
-    deletedAt: now,
-    expiresAt: now + RETENTION_MS,
+    deletedAt: startedAt,
+    expiresAt: startedAt + RETENTION_MS,
     attempts: 0,
     // 审计用：谁被搬走、谁被保留、被哪些会话以什么方式引用。
     // 旧记录没有这一块，读取时按空处理。
@@ -945,6 +1282,10 @@ async function removeSession(ctx, sid, title) {
   } catch {
     recorded = false
   }
+
+  // 只有记录写成功才删清单：清单永远比记录晚消失，
+  // 这样万一记录写失败，清单还留着，下次启动能靠它补出记录。
+  if (recorded) await disposeManifest(sid)
 
   // 日志已经搬走，缓存里那份结论作废。
   forgetAttachmentScan(info.dir)
@@ -1692,9 +2033,12 @@ function sendJson(res, status, body) {
 export function apply(ctx) {
   // 先把数据目录定下来，再创建状态目录——否则可能建到错误的 home 下。
   const ready = probeHome(ctx?.logger).catch(() => dshHome())
-  void ready
+  recoveryDone = ready
     .then(() => migrateLegacyState(ctx?.logger))
     .then(() => fsp.mkdir(recordsDir(), { recursive: true }))
+    .then(() => fsp.mkdir(pendingDir(), { recursive: true }))
+    // 界面起来之后异步补完上一次中断的删除；没有清单时只做一次 readdir。
+    .then(() => recoverInterrupted(ctx, ctx?.logger))
     .catch(() => {})
 
   const mount = (path, handler) => ctx.effect(() => ctx.webServer.register({
@@ -1782,6 +2126,49 @@ export function apply(ctx) {
     sendJson(res, result.ok ? 200 : 400, result)
   })
 
+  // 启动补完删除的结果：界面加载后拉一次，有内容就弹提示，然后 ack 清掉。
+  // 先等补完任务结束再回，避免界面抢在补完之前拿到 null。
+  mount('/recovery', async (req, res) => {
+    await recoveryDone.catch(() => {})
+    sendJson(res, 200, { ok: true, recovery: lastRecovery, blocked: recoveryBlocked })
+  })
+
+  mount('/recovery/ack', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    lastRecovery = null
+    sendJson(res, 200, { ok: true })
+  })
+
+  // 用户点「已删除」：重新核对清单上的文件是否已经不在原位。
+  // 全部消失的清单直接收尾（补记录、删清单），剩下的继续留在弹窗里。
+  mount('/recovery/retry', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const still = []
+    for (const entry of recoveryBlocked) {
+      const left = entry.files.filter((file) => existsSync(file.path))
+      if (left.length > 0) {
+        still.push({ sid: entry.sid, title: entry.title, files: left })
+        continue
+      }
+      const manifest = await readManifest(entry.sid)
+      if (manifest === null) {
+        await disposeManifest(entry.sid)
+        continue
+      }
+      await finalizeManifest(ctx, entry.sid, manifest, filterManifestPaths(manifest.paths), ctx?.logger)
+    }
+    recoveryBlocked = still
+    sendJson(res, 200, { ok: true, blocked: recoveryBlocked })
+  })
+
+  // 用户点「忽略」：放弃这次删除，清单按临时文件删掉。
+  mount('/recovery/ignore', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    for (const entry of recoveryBlocked) await disposeManifest(entry.sid)
+    recoveryBlocked = []
+    sendJson(res, 200, { ok: true })
+  })
+
   // 手动释放：把某个会话从宿主内存里摘掉。
   // 正常删除会自动做这件事，这个接口用于清理历史遗留的「幽灵」条目。
   mount('/release', async (req, res) => {
@@ -1847,6 +2234,11 @@ export const internals = {
   attachmentInventory,
   attachmentsOf,
   cacheStats,
+  disposeManifest,
+  filterManifestPaths,
+  recoverInterrupted,
+  rollbackRecycle,
+  writeManifest,
   clearCache,
   clearOrphans,
   dshHome,
