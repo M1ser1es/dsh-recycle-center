@@ -34,8 +34,14 @@
 
 ## 已知的安全边界
 
-- 插件的 HTTP 接口只接受带 `x-dsh-recycle-center: 1` 且 Origin/Host 同源的请求，
-  但 DSH 的 Web 服务器本身没有鉴权——这也是插件必须自己把关的原因。
+- 插件的 HTTP 接口要求请求带 `x-dsh-recycle-center: 1`，并且：
+  - **Host 必须是回环、IP 字面量或 `*.local`**——普通域名一律拒绝，
+    用于防 DNS 重绑定（域名解析到 127.0.0.1 时 Origin 与 Host 会一致）。
+    自定义域名可通过环境变量 `DSH_RECYCLE_CENTER_ALLOWED_HOSTS` 放行；
+  - 带 Origin 的请求还必须与 Host 同源。
+- 会改文件的操作有跨进程文件锁（`recyclebin/.lock`），避免两个 DSH 窗口同时删同一会话。
+- PowerShell 只使用系统目录下的绝对路径；找不到就直接报错，不会回退到按名字查找，
+  避免被污染的 PATH 劫持。
 - 路径全部来自插件自己算出的固定规则，不接受请求里的任意路径；
   记录里的 `movedFiles` 在恢复时会重新校验是否在允许的根目录内。
 - 超过回收站容量时会拒绝操作，绝不退化成永久删除。

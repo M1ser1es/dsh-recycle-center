@@ -50,3 +50,9 @@ test('isInside：完全不相关的路径不算', () => {
   const root = join('C:', 'Users', 'x', '.dsh')
   assert.equal(isInside(root, join('D:', 'DSH Assistant', 'output')), false)
 })
+
+test('Windows 下大小写不同也视为同一路径', { skip: process.platform !== 'win32' }, () => {
+  const root = 'C:\\Users\\X\\.dsh'
+  assert.equal(isInside(root, 'c:\\users\\x\\.dsh\\sessions\\a'), true)
+  assert.equal(isInside('c:\\users\\x\\.dsh', 'C:\\Users\\X\\.dsh\\sessions\\a'), true)
+})

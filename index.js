@@ -42,6 +42,10 @@ const RETENTION_DAYS = 7
 const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
 const SWEEP_INTERVAL_MS = 30 * 60 * 1000
 const MAX_BODY_BYTES = 64 * 1024
+
+// 跨进程锁：等待上限 + 陈旧锁判定阈值。
+const LOCK_WAIT_MS = 15 * 1000
+const LOCK_STALE_MS = 10 * 60 * 1000
 const RECORD_VERSION = 1
 
 /** 检查附件归属时最多扫多少个会话，超过就判定「算不清」并拒绝删除。 */
@@ -447,8 +451,66 @@ let mutationChain = Promise.resolve()
  * @param {() => Promise<T>} task
  * @returns {Promise<T>}
  */
+/**
+ * 跨进程互斥锁。
+ *
+ * `mutationChain` 只能串行化同一个宿主进程里的操作。开两个 DSH 窗口同时删同一个
+ * 会话时，两个进程会各自搬一半——所以再加一把文件锁。
+ *
+ * 锁文件放在插件自己的状态目录：`recyclebin/.lock`。
+ * 拿到锁的进程在释放时删掉它；超过 LOCK_STALE_MS 没动静的锁视为遗留，直接接管。
+ *
+ * @returns {Promise<() => Promise<void>>} 释放函数
+ */
+async function acquireProcessLock() {
+  const file = join(stateRoot(), '.lock')
+  await fsp.mkdir(stateRoot(), { recursive: true })
+  const deadline = Date.now() + LOCK_WAIT_MS
+  for (;;) {
+    try {
+      const handle = await fsp.open(file, 'wx')
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8')
+      } catch {
+        // 写不进内容不影响“锁已被占用”这个事实
+      }
+      return async () => {
+        try { await handle.close() } catch { /* 已关闭 */ }
+        try { await fsp.unlink(file) } catch { /* 已被陈旧清理拿走 */ }
+      }
+    } catch (error) {
+      if (error === null || typeof error !== 'object' || error.code !== 'EEXIST') throw error
+      try {
+        const stat = await fsp.stat(file)
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          await fsp.unlink(file)
+          continue
+        }
+      } catch {
+        // 锁刚被释放，立刻重试
+      }
+      if (Date.now() > deadline) throw new Error('另一个 DSH 窗口正在执行删除操作，请稍后重试')
+      await new Promise((resolve) => setTimeout(resolve, 120))
+    }
+  }
+}
+
+/**
+ * 串行执行一次会改文件的操作：进程内排队 + 跨进程文件锁。
+ * @template T
+ * @param {() => Promise<T>} task
+ * @returns {Promise<T>}
+ */
 function withMutationLock(task) {
-  const run = mutationChain.then(task, task)
+  const guarded = async () => {
+    const release = await acquireProcessLock()
+    try {
+      return await task()
+    } finally {
+      await release()
+    }
+  }
+  const run = mutationChain.then(guarded, guarded)
   mutationChain = run.then(() => undefined, () => undefined)
   return run
 }
@@ -1959,8 +2021,64 @@ async function openAttachmentStore() {
  * 否则任何本机程序、以及任何网页发出的「简单请求」都能触发删除。
  * @param {import('node:http').IncomingMessage} req
  */
+/**
+ * 允许的 Host 主机名：回环、IP 字面量、局域网 mDNS，外加环境变量白名单。
+ * 域名一律拒绝——DNS 重绑定必然要用域名。
+ */
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+const IPV4_LITERAL = /^\d{1,3}(\.\d{1,3}){3}$/
+const IPV6_LITERAL = /^\[[0-9a-f:]+\]$/i
+
+/**
+ * 从 Host 头里取出主机名（去掉端口），统一小写。
+ * @param {string} hostHeader
+ * @returns {string}
+ */
+function hostnameOf(hostHeader) {
+  const raw = String(hostHeader || '').trim()
+  if (raw === '') return ''
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']')
+    return (end > 0 ? raw.slice(0, end + 1) : raw).toLowerCase()
+  }
+  const colon = raw.lastIndexOf(':')
+  return (colon > 0 ? raw.slice(0, colon) : raw).toLowerCase()
+}
+
+/**
+ * Host 头是否可信。
+ *
+ * DNS 重绑定的本质是「一个域名指向了 127.0.0.1」：这时 Origin 和 Host 都是
+ * 攻击者的域名，两者相等，光靠同源比较挡不住。所以这里再要求主机名必须是
+ * 回环、IP 字面量或 `*.local`——**普通域名一律拒绝**，重绑定必然要用域名。
+ *
+ * 确实需要用自定义域名访问 DSH 时，把它加进环境变量
+ * `DSH_RECYCLE_CENTER_ALLOWED_HOSTS`（逗号分隔，可带端口）。
+ *
+ * @param {string} hostHeader
+ * @param {string} [extraHosts]
+ * @returns {boolean}
+ */
+function isAllowedHost(hostHeader, extraHosts) {
+  const hostname = hostnameOf(hostHeader)
+  if (hostname === '') return false
+  if (LOOPBACK_HOSTNAMES.has(hostname)) return true
+  if (IPV4_LITERAL.test(hostname)) return true
+  if (IPV6_LITERAL.test(hostname)) return true
+  if (hostname.endsWith('.local')) return true
+  const source = typeof extraHosts === 'string' ? extraHosts : (process.env.DSH_RECYCLE_CENTER_ALLOWED_HOSTS || '')
+  const extra = source.split(',').map((item) => hostnameOf(item)).filter((item) => item !== '')
+  return extra.includes(hostname)
+}
+
 function requireOwnPage(req) {
   if (req.headers['x-dsh-recycle-center'] !== '1') throw new Error('缺少插件请求标记')
+
+  // 先卡 Host：挡住 DNS 重绑定（域名解析到 127.0.0.1 时 Origin 与 Host 会一致）
+  if (!isAllowedHost(req.headers.host)) {
+    throw new Error('请求的 Host 不被允许（可能是 DNS 重绑定）；如确需用自定义域名访问，请设置 DSH_RECYCLE_CENTER_ALLOWED_HOSTS')
+  }
+
   const origin = req.headers.origin
   if (typeof origin !== 'string' || origin === '' || origin === 'null') return
   let host
@@ -2063,7 +2181,7 @@ export function apply(ctx) {
     sendJson(res, 200, {
       ok: true,
       plugin: name,
-      version: '0.5.0',
+      version: '0.5.1',
       home,
       homeResolved: resolvedHome !== null,
       homeHasSessions: existsSync(join(home, 'sessions')),
@@ -2243,6 +2361,7 @@ export const internals = {
   clearOrphans,
   dshHome,
   findSessionDirs,
+  isAllowedHost,
   forgetRecord,
   listRecords,
   openAttachmentStore,
