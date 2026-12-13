@@ -105,7 +105,6 @@ window.__ModuleLoader__.load({
       '.dsb-verdict.ok{background:rgba(60,160,110,.14);color:var(--dsw-alias-label-primary)}',
       '.dsb-verdict.warn{background:rgba(200,150,40,.16);color:var(--dsw-alias-label-primary)}',
       '.dsb-verdict.bad{background:rgba(214,72,60,.14);color:var(--dsw-alias-state-error-primary)}',
-      '.dsb-ack{display:flex;gap:8px;align-items:flex-start;margin-top:12px;font-size:12.5px;cursor:pointer}',
       '.dsb-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}',
       '.dsb-btn{height:30px;padding:0 14px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:inherit;font:inherit;cursor:pointer}',
       '.dsb-btn:disabled{opacity:.45;cursor:not-allowed}',
@@ -240,7 +239,6 @@ window.__ModuleLoader__.load({
     function DialogBody({ request, purgeStore }) {
       const [info, setInfo] = React.useState(null)
       const [error, setError] = React.useState(null)
-      const [acked, setAcked] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
       const [done, setDone] = React.useState(null)
 
@@ -327,11 +325,6 @@ window.__ModuleLoader__.load({
               + '如果想更稳妥，可以先切换到别的对话再回来删——那样它的内存实例会先被卸载。'))
           }
         }
-        if (info !== null && info.deletable) {
-          body.push(h('label', { key: 'ack', className: 'dsb-ack' },
-            h('input', { type: 'checkbox', checked: acked, onChange: (event) => setAcked(event.target.checked) }),
-            h('span', null, '我知道这个对话会从列表消失，会话目录、索引文件' + (info.attachmentCount > 0 ? '和它的附件' : '') + '会进 Windows 回收站；7 天后这条删除记录也会进去。')))
-        }
       }
 
       const footer = done !== null
@@ -342,7 +335,7 @@ window.__ModuleLoader__.load({
              key: 'confirm',
              type: 'button',
              className: 'dsb-btn danger',
-             disabled: busy || acked !== true || info === null || !info.deletable,
+             disabled: busy || info === null || !info.deletable,
              onClick: confirm,
            }, busy ? '正在删除…' : '删除')]
 
