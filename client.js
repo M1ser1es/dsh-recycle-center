@@ -230,6 +230,50 @@ window.__ModuleLoader__.load({
 
     /* ── 删除确认框 ────────────────────────────────────────────────── */
 
+    /**
+     * 弹窗的键盘可达性。
+     *
+     *   · 打开时把焦点移到第一个可聚焦元素（删除弹窗里是「取消」）
+     *   · Tab / Shift+Tab 只在弹窗内循环，不会跑到背后的页面
+     *   · Esc 关闭
+     *
+     * onEscape 存进 ref：否则每次渲染都会重新绑定、把焦点抢回来。
+     */
+    function useFocusTrap(ref, onEscape) {
+      const escapeRef = React.useRef(onEscape)
+      React.useEffect(() => { escapeRef.current = onEscape }, [onEscape])
+      React.useEffect(() => {
+        const node = ref.current
+        if (node === null || node === undefined) return undefined
+        const selector = 'button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])'
+        const focusables = () => Array.from(node.querySelectorAll(selector))
+        const first = focusables()[0]
+        if (first !== undefined) first.focus()
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            escapeRef.current?.()
+            return
+          }
+          if (event.key !== 'Tab') return
+          const list = focusables()
+          if (list.length === 0) return
+          const firstEl = list[0]
+          const lastEl = list[list.length - 1]
+          if (event.shiftKey && document.activeElement === firstEl) {
+            event.preventDefault()
+            lastEl.focus()
+          } else if (!event.shiftKey && document.activeElement === lastEl) {
+            event.preventDefault()
+            firstEl.focus()
+          }
+        }
+        node.addEventListener('keydown', onKeyDown)
+        return () => node.removeEventListener('keydown', onKeyDown)
+      }, [ref])
+    }
+
     function DeleteDialog({ purgeStore }) {
       const request = React.useSyncExternalStore(purgeStore.subscribe, purgeStore.getSnapshot)
       if (request === null) return null
@@ -251,6 +295,9 @@ window.__ModuleLoader__.load({
       }, [request.sessionId])
 
       const close = () => { if (!busy) purgeStore.close() }
+
+      const cardRef = React.useRef(null)
+      useFocusTrap(cardRef, close)
 
       const confirm = () => {
         setBusy(true)
@@ -340,7 +387,7 @@ window.__ModuleLoader__.load({
            }, busy ? '正在删除…' : '删除')]
 
       return h('div', { className: 'dsb-overlay', onClick: (event) => { if (event.target === event.currentTarget) close() } },
-        h('div', { className: 'dsb-card', role: 'dialog', 'aria-modal': 'true' },
+        h('div', { className: 'dsb-card', role: 'dialog', 'aria-modal': 'true', ref: cardRef },
           body,
           h('div', { className: 'dsb-foot' }, footer)))
     }

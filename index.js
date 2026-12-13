@@ -888,8 +888,12 @@ async function removeSession(ctx, sid, title) {
     }
   }
 
+  // 只有「会话原本就在宿主内存里」时，释放才会触发投影缓存写最终 checkpoint。
+  // 没加载过的会话不会写，为它等 1.5 秒纯属浪费——所以下面两步都按需执行。
+  const wasLive = info.open === true
+
   // 等这次落盘稳定下来再动手，避免搬完之后又被写回。
-  const settled = await waitForFileSettle(info.cacheExists ? info.cache : null)
+  const settled = wasLive ? await waitForFileSettle(info.cacheExists ? info.cache : null) : true
 
   const moved = await callBin('recycle', { paths: targets })
   const rows = moved && Array.isArray(moved.results) ? moved.results : []
@@ -909,7 +913,7 @@ async function removeSession(ctx, sid, title) {
 
   // 兜底：万一落盘比等待更慢，再补搬一次。只统计「意料之外」的复活，
   // 索引文件被重写属于预期内的时序，不再报给用户。
-  const extraMoved = await recycleResurrected(targets)
+  const extraMoved = wasLive ? await recycleResurrected(targets) : []
   const unexpected = extraMoved.filter((path) => path !== info.cache)
 
   const now = Date.now()
