@@ -2063,7 +2063,7 @@ export function apply(ctx) {
     sendJson(res, 200, {
       ok: true,
       plugin: name,
-      version: '0.4.3',
+      version: '0.5.0',
       home,
       homeResolved: resolvedHome !== null,
       homeHasSessions: existsSync(join(home, 'sessions')),
