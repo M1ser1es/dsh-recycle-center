@@ -120,6 +120,10 @@ window.__ModuleLoader__.load({
       '.dsb-page h2{margin:0 0 6px;font-size:15px;font-weight:600}',
       '.dsb-page p.intro{margin:0;color:var(--dsw-alias-label-tertiary);font-size:13px}',
       '.dsb-count{color:var(--dsw-alias-label-tertiary);font-size:12px;margin:10px 0 0}',
+      '.dsb-search{display:flex;gap:8px;align-items:center;margin-top:10px}',
+      '.dsb-search-input{flex:1;min-width:0;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:inherit;font:inherit;font-size:12.5px}',
+      '.dsb-search-input::placeholder{color:var(--dsw-alias-label-tertiary)}',
+      '.dsb-search-input:focus{outline:1px solid var(--dsw-alias-border-l1)}',
       '.dsb-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}',
       '.dsb-item{border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:10px 12px;display:flex;gap:12px;align-items:center}',
       '.dsb-item-main{flex:1;min-width:0}',
@@ -554,6 +558,7 @@ window.__ModuleLoader__.load({
       const [listError, setListError] = React.useState(null)
       const [busy, setBusy] = React.useState('')
       const [note, setNote] = React.useState(null)
+      const [query, setQuery] = React.useState('')
 
       const [cache, setCache] = React.useState(null)
       const [cacheError, setCacheError] = React.useState(null)
@@ -674,7 +679,15 @@ window.__ModuleLoader__.load({
           .finally(() => setBusy(''))
       }
 
-      const rows = (entries || []).map((entry) => h('div', { key: entry.sid, className: 'dsb-item' },
+      // 搜索：在已加载的列表里按标题 / 会话 id 过滤，不发请求。
+      const keyword = query.trim().toLowerCase()
+      const matched = (entries || []).filter((entry) => {
+        if (keyword === '') return true
+        return String(entry.title || '').toLowerCase().includes(keyword)
+          || String(entry.sid || '').toLowerCase().includes(keyword)
+      })
+
+      const rows = matched.map((entry) => h('div', { key: entry.sid, className: 'dsb-item' },
         h('div', { className: 'dsb-item-main' },
           h('div', { className: 'dsb-item-title' }, entry.title || entry.sid),
           h('div', { className: 'dsb-item-meta' },
@@ -709,7 +722,31 @@ window.__ModuleLoader__.load({
           }, '刷新页面')),
         h('p', { className: 'intro' },
           '这里列出本插件删除的对话。它们的会话目录、索引文件和相关附件都在 Windows 回收站里，7 天内点「恢复」就能放回原来的工作区和原位置；满 7 天后，这台机器上的删除记录本身也会被移进回收站，届时不再支持在这里恢复。'),
-        entries !== null ? h('p', { className: 'dsb-count' }, '共 ' + entries.length + ' 条') : null,
+        entries !== null
+          ? h('p', { className: 'dsb-count' },
+              keyword === ''
+                ? '共 ' + entries.length + ' 条'
+                : '匹配 ' + matched.length + ' / ' + entries.length + ' 条')
+          : null,
+        entries !== null && entries.length > 0
+          ? h('div', { className: 'dsb-search' },
+              h('input', {
+                type: 'search',
+                className: 'dsb-search-input',
+                placeholder: '按标题或会话 id 搜索…',
+                value: query,
+                onChange: (event) => setQuery(event.target.value),
+                'aria-label': '搜索已删除的对话',
+              }),
+              query !== ''
+                ? h('button', {
+                    type: 'button',
+                    className: 'dsb-btn small',
+                    title: '清空搜索',
+                    onClick: () => setQuery(''),
+                  }, '清空')
+                : null)
+          : null,
         listError !== null ? h('div', { className: 'dsb-verdict bad', style: { marginTop: 10 } }, listError) : null,
         note !== null ? h('div', { className: 'dsb-verdict ' + note.tone, style: { marginTop: 10 } },
           note.text,
@@ -720,7 +757,10 @@ window.__ModuleLoader__.load({
             onClick: () => window.location.reload(),
           }, '刷新页面') : null) : null,
         entries === null ? h('p', { className: 'dsb-empty' }, '正在读取…') : null,
-        entries !== null && rows.length === 0 ? h('p', { className: 'dsb-empty' }, '目前没有已删除的对话。') : null,
+        entries !== null && rows.length === 0
+          ? h('p', { className: 'dsb-empty' },
+              keyword === '' ? '目前没有已删除的对话。' : '没有匹配的已删除对话。')
+          : null,
         h('div', { className: 'dsb-list' }, rows),
 
         // 图片缓存：只占右下角一小块，不抢列表的位置。
