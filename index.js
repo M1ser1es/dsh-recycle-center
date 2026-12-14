@@ -882,6 +882,25 @@ function releaseLiveSession(ctx, sid) {
 /* ── 删除前分析 ───────────────────────────────────────────────────────── */
 
 /**
+ * 卷类型检查：只有本地 NTFS 固定磁盘的回收站才可靠。
+ * 网络盘、移动介质、非 NTFS 一律按“回收站不可用”拒绝，绝不冒险。
+ *
+ * @param {any} probe callBin('probe') 的结果
+ * @returns {string | null} 有问题时返回给用户看的说明
+ */
+function volumeProblem(probe) {
+  const fs = String(probe.fs || '')
+  const type = String(probe.driveType || '')
+  if (fs.toUpperCase() !== 'NTFS') {
+    return '只支持本地 NTFS 卷（当前文件系统：' + (fs || '未知') + '），回收站不可用，已拒绝。'
+  }
+  if (type !== 'Fixed') {
+    return '只支持本地固定磁盘（当前类型：' + (type || '未知') + '），回收站不可用，已拒绝。'
+  }
+  return null
+}
+
+/**
  * 看一遍这个会话能不能安全地进回收站，并算出要搬哪些路径。
  * @param {any} ctx
  * @param {string} sid
@@ -899,6 +918,7 @@ async function analyze(ctx, sid) {
   const dir = dirs[0]
   const live = await liveness(ctx, sid)
   const probe = await callBin('probe', { path: dir })
+  const volumeIssue = probe.ok ? volumeProblem(probe) : null
   const ws = workspaceOf(ctx, sid)
   const cache = projCacheFile(sid)
   const cacheExists = existsSync(cache)
@@ -933,6 +953,7 @@ async function analyze(ctx, sid) {
   else if (!attachments.ok) verdict = { tone: 'bad', text: '读不全会话日志（' + (attachments.reason || '未知原因') + '），无法确认它引用了哪些附件，已拒绝。' }
   else if (sharedFailed !== null) verdict = { tone: 'bad', text: sharedFailed + '，为避免误删别人的附件已拒绝。' }
   else if (!probe.ok) verdict = { tone: 'bad', text: '读不到回收站信息，无法确认能安全放入：' + (probe.error || probe.code || '未知原因') }
+  else if (volumeIssue !== null) verdict = { tone: 'bad', text: volumeIssue }
   else if (probe.nukeOnDelete === 1) verdict = { tone: 'bad', text: '这台机器上该磁盘的回收站被关闭了（NukeOnDelete=1），删除会直接永久删除，已拒绝。' }
   else if (!probe.quotaKnown || !(probe.capacityMB > 0)) verdict = { tone: 'bad', text: '查不到该磁盘的回收站容量，无法保证放进回收站，已拒绝。' }
   else if (totalBytes > probe.capacityMB * 1024 * 1024) {
@@ -1691,6 +1712,10 @@ async function clearCache() {
   if (!probe.ok) {
     return { ok: false, code: 'PROBE_FAILED', error: '读不到回收站信息，已取消：' + String(probe.error || probe.code || '未知原因') }
   }
+  const volumeIssue = volumeProblem(probe)
+  if (volumeIssue !== null) {
+    return { ok: false, code: 'UNSUPPORTED_VOLUME', error: volumeIssue + '（已取消）' }
+  }
   if (probe.nukeOnDelete === 1) {
     return { ok: false, code: 'BIN_DISABLED', error: '这台机器上该磁盘的回收站被关闭了，清理会变成永久删除，已取消。' }
   }
@@ -2372,5 +2397,6 @@ export const internals = {
   restoreSession,
   sharedAttachmentIds,
   sweepExpired,
+  volumeProblem,
   writeRecord,
 }
