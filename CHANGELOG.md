@@ -7,6 +7,8 @@
 
 ## [未发布]
 
+## [0.5.3] - 2026-12-15
+
 ### 性能
 - 删除前的 `probe` 体检不再调用 `Get-Volume` / CIM 查询：文件系统与磁盘类型改用
   `[System.IO.DriveInfo]`，卷 GUID 改用 `mountvol`，注册表仍然只读查询。
