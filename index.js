@@ -2187,6 +2187,9 @@ export function apply(ctx) {
   const mount = (path, handler) => ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE + path,
+    // 显式要求 DSH 宿主准入（认证 + 来源检查）。当前 DSH 默认也是 required，
+    // 写出来是为了让兼容性声明和实际行为一致，并让审核能直接看到这一层。
+    auth: 'required',
     handler: (req, res) => {
       void (async () => {
         try {
@@ -2206,7 +2209,7 @@ export function apply(ctx) {
     sendJson(res, 200, {
       ok: true,
       plugin: name,
-      version: '0.5.3',
+      version: '0.5.4',
       home,
       homeResolved: resolvedHome !== null,
       homeHasSessions: existsSync(join(home, 'sessions')),

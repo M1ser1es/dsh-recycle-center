@@ -210,6 +210,9 @@ DSH 的附件仓库是**全局一份**、按内容寻址的（不按会话分目
 
 ## 安装与卸载
 
+需要 **DSH 0.2.3 或更高版本**（`package.json` 的 `engines.dsh` 声明）。插件的 HTTP 路由显式声明
+`auth: 'required'`，由 DSH 宿主完成认证与来源准入；插件自己再加一层请求标记与 Host 校验。
+
 从 npm 安装（版本可控、有 registry 缓存）：
 
 ```bash

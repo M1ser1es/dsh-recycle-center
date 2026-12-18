@@ -34,7 +34,8 @@
 
 ## 已知的安全边界
 
-- 插件的 HTTP 接口要求请求带 `x-dsh-recycle-center: 1`，并且：
+- 插件的 HTTP 路由显式声明 `auth: 'required'`（要求 DSH >= 0.2.3），由 DSH 宿主完成认证与来源准入；
+  插件自己还要求请求带 `x-dsh-recycle-center: 1`，并且：
   - **Host 必须是回环、IP 字面量或 `*.local`**——普通域名一律拒绝，
     用于防 DNS 重绑定（域名解析到 127.0.0.1 时 Origin 与 Host 会一致）。
     自定义域名可通过环境变量 `DSH_RECYCLE_CENTER_ALLOWED_HOSTS` 放行；
