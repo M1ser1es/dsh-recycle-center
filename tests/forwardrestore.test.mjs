@@ -122,3 +122,44 @@ test('恢复未完成：两边都找不到的附件保留恢复标记，并列�
   assert.ok(file)
   assert.match(file.reason, /找不到|不存在|回收站/)
 })
+
+test('删除失败后的回退清单：下次启动自动退回，成功后删掉清单', async () => {
+  const sid = 'session-rollback-a'
+  const dir = join(home, 'sessions', '--fake--', sid)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'session.txt'), 'delete failed', 'utf8')
+  moveToFakeBin(dir)
+  await internals.writeManifest({
+    version: 1, state: 'rollback', rollbackAttempts: 1, sid, title: 'Rollback A',
+    dir, paths: [dir], workspaceId: null, beforeSid: null,
+    wasArchived: false, wasPinned: false, deletedAt: Date.now(), expiresAt: Date.now() + 86400000,
+  })
+
+  const result = await internals.recoverInterrupted(null)
+  assert.equal(result.count, 0)
+  assert.equal(existsSync(dir), true)
+  assert.equal(readFileSync(join(dir, 'session.txt'), 'utf8'), 'delete failed')
+  assert.equal(existsSync(join(home, 'recyclebin', 'pending', sid + '.json')), false)
+})
+
+test('删除失败后的回退清单：第一次重试（启动）还失败保留，第二次仍失败进入弹窗', async () => {
+  const sid = 'session-rollback-b'
+  const dir = join(home, 'sessions', '--fake--', sid)
+  await internals.writeManifest({
+    version: 1, state: 'rollback', rollbackAttempts: 1, sid, title: 'Rollback B',
+    dir, paths: [dir], workspaceId: null, beforeSid: null,
+    wasArchived: false, wasPinned: false, deletedAt: Date.now(), expiresAt: Date.now() + 86400000,
+  })
+
+  let result = await internals.recoverInterrupted(null)
+  assert.ok(result.blocked.some((entry) => entry.sid === sid && entry.kind === 'rollback'))
+  let manifest = JSON.parse(readFileSync(join(home, 'recyclebin', 'pending', sid + '.json'), 'utf8'))
+  assert.equal(manifest.state, 'rollback')
+  assert.equal(manifest.rollbackAttempts, 2)
+
+  // 第三次（后续启动）不再自动重试，仍显示弹窗条目。
+  result = await internals.recoverInterrupted(null)
+  assert.ok(result.blocked.some((entry) => entry.sid === sid && entry.kind === 'rollback'))
+  manifest = JSON.parse(readFileSync(join(home, 'recyclebin', 'pending', sid + '.json'), 'utf8'))
+  assert.equal(manifest.rollbackAttempts, 2)
+})

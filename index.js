@@ -1669,15 +1669,70 @@ async function finalizeManifest(ctx, sid, manifest, paths, logger) {
  * @param {any} [logger]
  * @returns {Promise<{ count: number, items: Array<{ sid: string, title: string }> }>}
  */
-async function recoverInterrupted(ctx, logger) {
+function manifestFailureFiles(failures) {
+  const seen = new Set()
+  const files = []
+  for (const failure of failures || []) {
+    const path = String((failure && failure.path) || '')
+    if (path === '' || seen.has(path)) continue
+    seen.add(path)
+    files.push({
+      path,
+      name: String((failure && failure.name) || basename(path)),
+      reason: String((failure && (failure.reason || failure.error || failure.code)) || '未知原因'),
+    })
+  }
+  return files
+}
+
+/**
+ * 继续一次“删除失败后的回退”：只把还缺的文件从回收站退回原位置，
+ * 再恢复工作区/归档置顶状态。成功才删清单；失败返回原因给启动/重试流程。
+ */
+async function continueManifestRollback(ctx, manifest) {
+  const roots = managedRoots()
+  const paths = filterManifestPaths(manifest.paths, roots)
+  const failures = []
+  const bin = await listBinItems(roots)
+  for (const path of paths) {
+    if (existsSync(path)) continue
+    if (!bin.ok) {
+      failures.push({ path, name: basename(path), reason: '读不到 Windows 回收站列表：' + bin.error })
+      continue
+    }
+    const attempt = await tryRestoreMissingPath(path, bin.items)
+    if (!attempt.ok) failures.push(attempt)
+  }
+  if (failures.length > 0) return { ok: false, failures }
+
+  const attach = await reattachRestoredRecord(ctx, manifest)
+  const stateFailures = []
+  if (manifest.workspaceId && attach.attachError) {
+    stateFailures.push({ path: manifest.dir, name: '工作区', reason: attach.attachError })
+  }
+  for (const message of attach.stateErrors || []) {
+    stateFailures.push({ path: manifest.dir, name: '归档/置顶状态', reason: message })
+  }
+  if (stateFailures.length > 0) return { ok: false, failures: stateFailures }
+  return { ok: true }
+}
+
+/**
+ * 启动时收尾：扫描上一次中断或失败留下的清单。
+ *
+ * pending 清单继续完成删除；rollback 清单继续把文件退回原位置。
+ * rollback 的第一次运行失败保留状态，下次启动再试一次；再次失败就放进
+ * recoveryBlocked，由界面弹窗列出文件与原因，等待用户手动处理。
+ */
+async function recoverInterrupted(ctx, logger, options = {}) {
   let names
   try {
     names = await fsp.readdir(pendingDir())
   } catch {
-    return { count: 0, items: [] }
+    return { count: 0, items: [], blocked: [] }
   }
 
-  const roots = [sessionsRoot(), join(dshHome(), 'storages', 'session_projcache'), join(dshHome(), 'attachments', 'v1')]
+  const roots = managedRoots()
   const items = []
   const blocked = []
 
@@ -1700,19 +1755,66 @@ async function recoverInterrupted(ctx, logger) {
       continue
     }
 
+    const title = String(manifest.title || sid)
+
+    if (manifest.state === 'rollback') {
+      const attempts = Number(manifest.rollbackAttempts) || 1
+      const force = options && options.retryRollback === true
+      if (attempts >= 2 && !force) {
+        blocked.push({ sid, title, kind: 'rollback', files: manifestFailureFiles(manifest.lastRollbackFailures) })
+        continue
+      }
+      let result
+      try {
+        result = await continueManifestRollback(ctx, manifest)
+      } catch (error) {
+        result = {
+          ok: false,
+          failures: [{ path: manifest.dir, name: basename(String(manifest.dir || '')), reason: '继续回退时出错：' + String((error && error.message) || error) }],
+        }
+      }
+      if (result.ok) {
+        await disposeManifest(sid)
+        continue
+      }
+      const nextManifest = {
+        ...manifest,
+        state: 'rollback',
+        rollbackAttempts: attempts + 1,
+        lastRollbackFailures: manifestFailureFiles(result.failures),
+      }
+      try {
+        await writeManifest(nextManifest)
+      } catch {
+        // 写不回清单时不能留下旧的 pending 状态，否则下次启动会继续删除。
+        try { await disposeManifest(sid) } catch { /* ignore */ }
+      }
+      blocked.push({ sid, title, kind: 'rollback', files: manifestFailureFiles(result.failures) })
+      try { logger?.warn?.('dsh-recycle-center: 回退失败，等待用户处理 ' + sid) } catch { /* ignore */ }
+      continue
+    }
+
     const paths = filterManifestPaths(manifest.paths, roots)
     const remaining = paths.filter((path) => existsSync(path))
+    let moveRows = []
     if (remaining.length > 0) {
-      await binCall('recycle', { paths: remaining })
+      const moved = await binCall('recycle', { paths: remaining })
+      moveRows = moved && Array.isArray(moved.results) ? moved.results : []
     }
 
     // 自动补搬之后仍有残留 → 不再静默重试，交给界面的处理弹窗让用户手动搬
     const left = paths.filter((path) => existsSync(path))
     if (left.length > 0) {
+      const byPath = new Map(moveRows.map((row) => [row.path, row]))
       blocked.push({
         sid,
-        title: String(manifest.title || sid),
-        files: left.map((path) => ({ path, name: basename(path) })),
+        title,
+        kind: 'delete',
+        files: left.map((path) => ({
+          path,
+          name: basename(path),
+          reason: String((byPath.get(path) && (byPath.get(path).error || byPath.get(path).code)) || '仍然留在原位置'),
+        })),
       })
       try {
         logger?.warn?.('dsh-recycle-center: 补搬失败，等待用户处理 ' + sid)
@@ -1724,7 +1826,7 @@ async function recoverInterrupted(ctx, logger) {
 
     const finished = await finalizeManifest(ctx, sid, manifest, paths, logger)
     if (!finished) continue
-    items.push({ sid, title: String(manifest.title || sid) })
+    items.push({ sid, title })
   }
 
   recoveryBlocked = blocked
@@ -1899,8 +2001,33 @@ async function removeSession(ctx, sid, title) {
       })
       for (const message of back.errors) rollbackIssues.push(message)
     }
-    await disposeManifest(sid)
     return { rollback, rollbackIssues }
+  }
+
+  const rememberRollbackFailure = async (rollback, rollbackIssues, detail) => {
+    const failures = [
+      ...(rollback.failed || []).map((row) => ({
+        path: row.path,
+        name: row.name || basename(String(row.path || '')),
+        reason: String(row.reason || '没能退回原位置'),
+      })),
+      ...rollbackIssues.map((issue) => ({ path: info.dir, name: '工作区/状态', reason: String(issue) })),
+    ]
+    const updated = {
+      ...manifest,
+      state: 'rollback',
+      rollbackAttempts: 1,
+      lastRollbackFailures: failures,
+      lastFailure: String(detail || ''),
+    }
+    try {
+      await writeManifest(updated)
+      return true
+    } catch {
+      // 不能让旧的 pending 清单把下次启动引向“继续删除”，写不回就删掉。
+      try { await disposeManifest(sid) } catch { /* ignore */ }
+      return false
+    }
   }
 
   if (failed.length > 0) {
@@ -1915,7 +2042,19 @@ async function removeSession(ctx, sid, title) {
     const head = problems.length === 0
       ? '没能全部移进回收站，已完整回滚到删除前：'
       : '没能全部移进回收站，回滚未完全成功（' + problems.join('；') + '）：'
-    return { ok: false, code: 'RECYCLE_FAILED', error: head + detail, rollback }
+    if (problems.length === 0) {
+      await disposeManifest(sid)
+      return { ok: false, code: 'RECYCLE_FAILED', error: head + detail, rollback }
+    }
+    const saved = await rememberRollbackFailure(rollback, rollbackIssues, head + detail)
+    return {
+      ok: false,
+      code: 'RECYCLE_FAILED',
+      error: head + detail + (saved
+        ? '。已保留回退进度，下次启动会再尝试退回原位置；如果再次失败，会弹窗列出文件并提示手动处理。'
+        : '。回退进度没能保存，已清理临时清单；请按上面的文件列表手动处理。'),
+      rollback,
+    }
   }
 
   // 兜底：万一落盘比等待更慢，再补搬一次。只统计「意料之外」的复活，
@@ -1938,7 +2077,20 @@ async function removeSession(ctx, sid, title) {
     const head = problems.length === 0
       ? '删除后核对失败，已回滚到删除前：'
       : '删除后核对失败，回滚未完全成功（' + problems.join('；') + '）：'
-    return { ok: false, code: 'VERIFY_FAILED', error: head + detail, rollback, verify: { failures: verified.failures } }
+    if (problems.length === 0) {
+      await disposeManifest(sid)
+      return { ok: false, code: 'VERIFY_FAILED', error: head + detail, rollback, verify: { failures: verified.failures } }
+    }
+    const saved = await rememberRollbackFailure(rollback, rollbackIssues, head + detail)
+    return {
+      ok: false,
+      code: 'VERIFY_FAILED',
+      error: head + detail + (saved
+        ? '。已保留回退进度，下次启动会再尝试退回原位置；如果再次失败，会弹窗列出文件并提示手动处理。'
+        : '。回退进度没能保存，已清理临时清单；请按上面的文件列表手动处理。'),
+      rollback,
+      verify: { failures: verified.failures },
+    }
   }
 
   const record = {
@@ -3836,7 +3988,7 @@ export function apply(ctx) {
     sendJson(res, 200, {
       ok: true,
       recovery: lastRecovery,
-      blocked: recoveryBlocked.map((entry) => ({ ...entry, kind: 'delete' })),
+      blocked: recoveryBlocked.map((entry) => ({ ...entry, kind: entry.kind === 'rollback' ? 'rollback' : 'delete' })),
       restoreBlocked,
     })
   })
@@ -3853,9 +4005,13 @@ export function apply(ctx) {
     if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
     const still = []
     for (const entry of recoveryBlocked) {
+      if (entry.kind === 'rollback') {
+        still.push(entry)
+        continue
+      }
       const left = entry.files.filter((file) => existsSync(file.path))
       if (left.length > 0) {
-        still.push({ sid: entry.sid, title: entry.title, files: left })
+        still.push({ sid: entry.sid, title: entry.title, kind: 'delete', files: left })
         continue
       }
       const manifest = await readManifest(entry.sid)
@@ -3866,14 +4022,16 @@ export function apply(ctx) {
       await finalizeManifest(ctx, entry.sid, manifest, filterManifestPaths(manifest.paths), ctx?.logger)
     }
     recoveryBlocked = still
-    sendJson(res, 200, { ok: true, blocked: recoveryBlocked.map((entry) => ({ ...entry, kind: 'delete' })) })
+    sendJson(res, 200, { ok: true, blocked: recoveryBlocked.map((entry) => ({ ...entry, kind: entry.kind === 'rollback' ? 'rollback' : 'delete' })) })
   })
 
   // 用户点「忽略」：放弃这次删除，清单按临时文件删掉。
   mount('/recovery/ignore', async (req, res) => {
     if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
-    for (const entry of recoveryBlocked) await disposeManifest(entry.sid)
-    recoveryBlocked = []
+    for (const entry of recoveryBlocked) {
+      if (entry.kind !== 'rollback') await disposeManifest(entry.sid)
+    }
+    recoveryBlocked = recoveryBlocked.filter((entry) => entry.kind === 'rollback')
     sendJson(res, 200, { ok: true })
   })
 
@@ -3882,6 +4040,17 @@ export function apply(ctx) {
     if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
     const result = await withMutationLock(() => recoverInterruptedRestores(ctx, ctx?.logger))
     sendJson(res, 200, { ok: true, restoreBlocked, completed: result.count })
+  })
+
+  // 删除失败后的回退，用户在弹窗里点重试时再试一次（可强制尝试已到第二次失败的清单）。
+  mount('/recovery/rollback-retry', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const result = await withMutationLock(() => recoverInterrupted(ctx, ctx?.logger, { retryRollback: true }))
+    sendJson(res, 200, {
+      ok: true,
+      blocked: recoveryBlocked.map((entry) => ({ ...entry, kind: entry.kind === 'rollback' ? 'rollback' : 'delete' })),
+      completed: result.count,
+    })
   })
 
   // 手动释放：把某个会话从宿主内存里摘掉。

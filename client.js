@@ -1312,7 +1312,8 @@ window.__ModuleLoader__.load({
       const cardRef = React.useRef(null)
 
       const restoreEntries = blocked.filter((entry) => entry.kind === 'restore')
-      const deleteEntries = blocked.filter((entry) => entry.kind !== 'restore')
+      const rollbackEntries = blocked.filter((entry) => entry.kind === 'rollback')
+      const deleteEntries = blocked.filter((entry) => entry.kind !== 'restore' && entry.kind !== 'rollback')
       const files = deleteEntries.flatMap((entry) => entry.files)
       const restoreCount = restoreEntries.reduce((count, entry) => count + (Array.isArray(entry.files) ? entry.files.length : 0), 0)
 
@@ -1325,8 +1326,9 @@ window.__ModuleLoader__.load({
         setError(null)
         callHost('/recovery/ignore', {})
           .then(() => {
-            if (restoreEntries.length === 0) recoveryStore.close()
-            else setBlocked(restoreEntries)
+            const next = [...restoreEntries, ...rollbackEntries]
+            if (next.length === 0) recoveryStore.close()
+            else setBlocked(next)
           })
           .catch((reason) => setError(String(reason.message || reason)))
           .finally(() => setBusy(false))
@@ -1339,7 +1341,11 @@ window.__ModuleLoader__.load({
         callHost('/recovery/retry', {})
           .then((payload) => {
             const nextDelete = Array.isArray(payload.blocked) ? payload.blocked : []
-            const next = [...nextDelete, ...restoreEntries]
+            const next = [
+              ...nextDelete.filter((entry) => entry.kind !== 'rollback'),
+              ...restoreEntries,
+              ...rollbackEntries,
+            ]
             if (next.length === 0) {
               recoveryStore.close()
               return
@@ -1357,7 +1363,7 @@ window.__ModuleLoader__.load({
         callHost('/recovery/restore-retry', {})
           .then((payload) => {
             const nextRestore = Array.isArray(payload.restoreBlocked) ? payload.restoreBlocked : []
-            const next = [...deleteEntries, ...nextRestore]
+            const next = [...deleteEntries, ...rollbackEntries, ...nextRestore]
             if (next.length === 0) {
               recoveryStore.close()
               window.location.reload()
@@ -1365,6 +1371,26 @@ window.__ModuleLoader__.load({
             }
             setBlocked(next)
             if (nextRestore.length === 0) window.location.reload()
+          })
+          .catch((reason) => setError(String(reason.message || reason)))
+          .finally(() => setBusy(false))
+      }
+
+      // 删除失败后的回退：用户手动把文件放回原位后，再让宿主试一次。
+      const retryRollback = () => {
+        setBusy(true)
+        setError(null)
+        callHost('/recovery/rollback-retry', {})
+          .then((payload) => {
+            const nextBlocked = Array.isArray(payload.blocked) ? payload.blocked : []
+            const next = [...nextBlocked, ...restoreEntries]
+            if (next.length === 0) {
+              recoveryStore.close()
+              window.location.reload()
+              return
+            }
+            setBlocked(next)
+            if (nextBlocked.every((entry) => entry.kind !== 'rollback')) window.location.reload()
           })
           .catch((reason) => setError(String(reason.message || reason)))
           .finally(() => setBusy(false))
@@ -1385,13 +1411,27 @@ window.__ModuleLoader__.load({
                 h('p', { className: 'dsb-sub', style: { marginTop: 10 } },
                   '怎么手动处理：在 Windows 回收站里找到这些文件并放回原位置（或从其他备份恢复），然后点「重新检查恢复」。点「稍后处理」只会关闭本窗口，不会删除任何文件。'))
             : null,
+          rollbackEntries.length > 0
+            ? h('div', { style: restoreEntries.length > 0 ? { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)' } : null },
+                h('p', { className: 'dsb-title' }, '删除失败后，文件没能退回原位置'),
+                h('p', { className: 'dsb-sub' },
+                  '上次删除失败后自动回退没有完成，以下文件仍在 Windows 回收站里或状态还没恢复。请按原因手动处理；处理完点「重新检查回退」。'),
+                rollbackEntries.map((entry) => h('div', { key: 'rollback-' + entry.sid },
+                  h('p', { className: 'dsb-sub', style: { marginTop: 8, fontWeight: 600 } }, '会话：' + String(entry.title || entry.sid)),
+                  h('ul', { className: 'dsb-recovery-list' },
+                    (entry.files || []).map((file, index) => h('li', { key: String(index), title: String(file.path || '') },
+                      String(file.name || file.path || '') + (file.reason ? ' — ' + String(file.reason) : '')))))),
+                h('p', { className: 'dsb-sub', style: { marginTop: 10 } },
+                  '怎么手动处理：在 Windows 回收站里找到这些文件并放回原位置（或从其他备份恢复），然后点「重新检查回退」。点「稍后处理」只会关闭本窗口，不会删除任何文件。'))
+            : null,
           deleteEntries.length > 0
             ? h('div', { style: restoreEntries.length > 0 ? { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)' } : null },
                 h('p', { className: 'dsb-title' }, '上次删除没有完成'),
                 h('p', { className: 'dsb-sub' },
                   '上次删除会话时进程被意外中断，未能将下列文件移进回收站，需手动操作。'),
                 h('ul', { className: 'dsb-recovery-list' },
-                  files.map((file, index) => h('li', { key: String(index), title: String(file.path || '') }, String(file.name || file.path || '')))),
+                  files.map((file, index) => h('li', { key: String(index), title: String(file.path || '') },
+                    String(file.name || file.path || '') + (file.reason ? ' — ' + String(file.reason) : '')))),
                 h('p', { className: 'dsb-sub', style: { marginTop: 10 } },
                   '在文件资源管理器里把这些文件移进回收站后点「已删除」重新核对；点「忽略」则放弃这次删除。'))
             : null,
@@ -1399,12 +1439,16 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'dsb-verdict bad', style: { marginTop: 10 } }, error)
             : null,
           h('div', { className: 'dsb-foot' },
-            restoreEntries.length > 0
+            restoreEntries.length > 0 || rollbackEntries.length > 0
               ? h('button', { type: 'button', className: 'dsb-btn', disabled: busy, onClick: close }, '稍后处理')
               : null,
             restoreEntries.length > 0
               ? h('button', { type: 'button', className: 'dsb-btn danger', disabled: busy, onClick: retryRestore },
                   busy ? '检查中…' : '重新检查恢复')
+              : null,
+            rollbackEntries.length > 0
+              ? h('button', { type: 'button', className: 'dsb-btn danger', disabled: busy, onClick: retryRollback },
+                  busy ? '检查中…' : '重新检查回退')
               : null,
             deleteEntries.length > 0
               ? h('button', { type: 'button', className: 'dsb-btn', disabled: busy, onClick: ignore }, '忽略')
