@@ -920,6 +920,39 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('keydown', onKeyDown)
       }, [])
 
+      // 实时同步：宿主监听到 Windows 回收站变化后递增版本号，这里每秒钟问一次。
+      // 版本变化才重新拉 /list；页面隐藏时浏览器仍会节流定时器，但不需要手动刷新。
+      React.useEffect(() => {
+        let alive = true
+        let version = null
+        let polling = false
+        const tick = () => {
+          if (!alive || polling) return
+          polling = true
+          callHost('/watch', null)
+            .then((payload) => {
+              if (!alive) return
+              const next = Number(payload.version) || 0
+              if (version === null) {
+                version = next
+                return
+              }
+              if (next !== version) {
+                version = next
+                loadList()
+              }
+            })
+            .catch(() => {})
+            .finally(() => { polling = false })
+        }
+        tick()
+        const timer = setInterval(tick, 1000)
+        return () => {
+          alive = false
+          clearInterval(timer)
+        }
+      }, [loadList])
+
       const restore = (sid) => {
         setBusy(sid)
         setNote(null)

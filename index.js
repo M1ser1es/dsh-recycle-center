@@ -25,7 +25,7 @@
  *   · 回收站装不下时一律拒绝，绝不退化成永久删除。
  */
 
-import { existsSync, promises as fsp } from 'node:fs'
+import { existsSync, promises as fsp, watch as fsWatch } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
@@ -69,6 +69,9 @@ let lastRecovery = null
  * @type {Array<{ sid: string, title: string, files: Array<{ path: string, name: string }> }>}
  */
 let recoveryBlocked = []
+
+/** Windows 回收站监听的版本号；页面轮询它来判断是否需要重新读取列表。 */
+let binWatchVersion = 0
 
 /** 启动补完的任务句柄：/recovery 要等它结束再回，避免界面抢在补完之前拿到 null。 */
 let recoveryDone = Promise.resolve()
@@ -2577,6 +2580,72 @@ async function syncRecordsWithWindows(ctx) {
   return { binOk: true, items: bin.items, records: kept, discoveries, manualRestored, binRemoved }
 }
 
+/**
+ * 监听当前用户在各卷上的 Windows 回收站目录。
+ *
+ * 任何增删（用户在资源管理器里清空回收站、删除某个条目、或在外部手动还原）都会触发
+ * 一次防抖同步；同步完成后递增 binWatchVersion，界面轮询到变化后自动重新加载列表。
+ *
+ * 监听只是读目录变化，不读取、移动或删除回收站里的文件。
+ * @param {any} ctx
+ * @param {any} [logger]
+ * @returns {Promise<() => void>}
+ */
+async function startBinWatch(ctx, logger) {
+  let result
+  try {
+    result = await callBin('bin-watch-dirs', { roots: managedRoots() })
+  } catch {
+    result = null
+  }
+  if (!result || result.ok !== true || !Array.isArray(result.dirs) || result.dirs.length === 0) {
+    try { logger?.warn?.('dsh-recycle-center: 没有找到可监听的 Windows 回收站目录') } catch { /* ignore */ }
+    return () => {}
+  }
+
+  const watchers = []
+  let timer = null
+  let disposed = false
+  const schedule = () => {
+    if (disposed) return
+    if (timer !== null) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      if (disposed) return
+      void withMutationLock(() => syncRecordsWithWindows(ctx))
+        .catch(() => {})
+        .then(() => {
+          if (!disposed) binWatchVersion += 1
+        })
+    }, 350)
+    if (timer.unref) timer.unref()
+  }
+
+  for (const dir of result.dirs) {
+    try {
+      const watcher = fsWatch(dir, { persistent: false }, () => schedule())
+      watcher.on('error', () => {})
+      watchers.push(watcher)
+    } catch (error) {
+      try { logger?.warn?.('dsh-recycle-center: 回收站监听启动失败：' + String((error && error.message) || error)) } catch { /* ignore */ }
+    }
+  }
+  if (watchers.length === 0) {
+    try { logger?.warn?.('dsh-recycle-center: 回收站监听无法启动') } catch { /* ignore */ }
+  }
+
+  return () => {
+    disposed = true
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    for (const watcher of watchers) {
+      try { watcher.close() } catch { /* ignore */ }
+    }
+  }
+}
+
 /* ── 7 天到期 ─────────────────────────────────────────────────────────── */
 
 /**
@@ -3236,6 +3305,19 @@ export function apply(ctx) {
     .then(() => recoverInterruptedRestores(ctx, ctx?.logger))
     .catch(() => {})
 
+  // 实时监听当前用户的 Windows 回收站目录：系统里删掉会话文件后，
+  // 记录会在后台被清理，界面通过 /watch 轮询到版本变化后自动刷新。
+  let stopBinWatch = () => {}
+  let binWatchDisposed = false
+  void startBinWatch(ctx, ctx?.logger).then((stop) => {
+    if (binWatchDisposed) stop()
+    else stopBinWatch = stop
+  }).catch(() => {})
+  ctx.effect(() => () => {
+    binWatchDisposed = true
+    stopBinWatch()
+  }, 'dsh-recycle-center: bin watch')
+
   const mount = (path, handler) => ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE + path,
@@ -3270,6 +3352,10 @@ export function apply(ctx) {
   })
 
   // 会话锁名单：锁定后本插件拒绝删除这个会话（其他插件/手动操作不受影响）。
+  mount('/watch', async (req, res) => {
+    sendJson(res, 200, { ok: true, version: binWatchVersion })
+  })
+
   mount('/locks', async (req, res) => {
     sendJson(res, 200, { ok: true, lockedSessionIds: await readLockedSessionIds() })
   })
