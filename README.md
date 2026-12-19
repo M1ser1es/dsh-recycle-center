@@ -313,7 +313,7 @@ dsh plugin add ./dsh-recycle-center
 npm run check    # 语法检查
 npm test         # 单元测试与“假回收站”测试，不碰真实 Windows 回收站
 
-# 可选：Windows 真机集成测试（只操作临时文件，并会把它们还原回临时目录）
+# 可选：Windows 真机集成测试（只操作自建临时文件；结束后临时目录会移进 Windows 回收站）
 npm run test:integration
 ```
 

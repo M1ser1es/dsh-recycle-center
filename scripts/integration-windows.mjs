@@ -10,7 +10,8 @@
  *   4. 通过还原动作把它取回临时目录并核对内容。
  *
  * 不碰真实会话文件，不删除 Windows 回收站里的内容，也不清空回收站。
- * 测试结束后临时目录会留在系统 Temp 下（这是助手创建的测试数据），不自动永久清理。
+ * 测试结束（无论成功失败）都会把这个临时目录移进 Windows 回收站，不留在系统 Temp 下；
+ * 也不使用永久删除。
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -87,4 +88,9 @@ try {
   console.log('测试目录已还原在：' + dir)
 } finally {
   if (watcher !== null) watcher.close()
+  if (existsSync(root)) {
+    const cleaned = await callBin('recycle', { paths: [root] })
+    if (cleaned.ok) console.log('测试临时目录已移进 Windows 回收站：' + root)
+    else console.log('临时目录没能移进回收站，保留在：' + root)
+  }
 }
