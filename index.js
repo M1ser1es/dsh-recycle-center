@@ -328,6 +328,9 @@ function recordPath(sid) {
  * @property {number} deletedAt
  * @property {number} expiresAt
  * @property {number} attempts
+ * @property {number|null} bytes 删除时移走的总字节数（旧记录没有这个字段）
+ * @property {boolean} wasArchived 删除前是否处于归档状态
+ * @property {boolean} wasPinned 删除前是否处于置顶状态
  */
 
 /**
@@ -364,6 +367,9 @@ function normalizeRecord(raw) {
     deletedAt: Number(raw.deletedAt) || 0,
     expiresAt: Number(raw.expiresAt) || 0,
     attempts: Number(raw.attempts) || 0,
+    bytes: typeof raw.bytes === 'number' && Number.isFinite(raw.bytes) && raw.bytes >= 0 ? raw.bytes : null,
+    wasArchived: raw.wasArchived === true,
+    wasPinned: raw.wasPinned === true,
     attachments: normalizeRecordAttachments(raw.attachments),
   }
 }
@@ -789,6 +795,123 @@ function workspaceOf(ctx, sid) {
 }
 
 /**
+ * 读会话当前的归档 / 置顶状态。两者互斥（归档会取消置顶）。
+ * @param {any} ctx
+ * @param {string} sid
+ * @returns {{ archived: boolean, pinned: boolean }}
+ */
+function workspaceFlagsOf(ctx, sid) {
+  const registry = registryOf(ctx)
+  let archived = false
+  let pinned = false
+  try {
+    archived = Boolean(registry && Array.isArray(registry.archivedSessionIds) && registry.archivedSessionIds.includes(sid))
+  } catch {
+    archived = false
+  }
+  try {
+    pinned = Boolean(!archived && registry && Array.isArray(registry.pinnedSessionIds) && registry.pinnedSessionIds.includes(sid))
+  } catch {
+    pinned = false
+  }
+  return { archived, pinned }
+}
+
+/**
+ * 删除前清掉会话在注册表里的归档 / 置顶成员关系。
+ * 只动确实存在的成员；失败时把错误带回去，不吞掉。
+ * @param {any} ctx
+ * @param {string} sid
+ * @param {{ archived?: boolean, pinned?: boolean } | null} flags
+ * @returns {Promise<{ changed: { archived: boolean, pinned: boolean }, errors: string[] }>}
+ */
+async function clearWorkspaceFlags(ctx, sid, flags) {
+  const changed = { archived: false, pinned: false }
+  const errors = []
+  if (!flags || (!flags.archived && !flags.pinned)) return { changed, errors }
+
+  const registry = registryOf(ctx)
+  if (!registry) {
+    errors.push('找不到工作区注册表')
+    return { changed, errors }
+  }
+
+  if (flags.archived) {
+    if (typeof registry.unarchiveSession !== 'function') {
+      errors.push('当前 DSH 没有 unarchiveSession 接口')
+    } else {
+      try {
+        await registry.unarchiveSession(sid)
+        changed.archived = true
+      } catch (error) {
+        errors.push('取消归档失败：' + String((error && error.message) || error))
+      }
+    }
+  } else if (flags.pinned) {
+    if (typeof registry.unpinSession !== 'function') {
+      errors.push('当前 DSH 没有 unpinSession 接口')
+    } else {
+      try {
+        await registry.unpinSession(sid)
+        changed.pinned = true
+      } catch (error) {
+        errors.push('取消置顶失败：' + String((error && error.message) || error))
+      }
+    }
+  }
+
+  return { changed, errors }
+}
+
+/**
+ * 把会话的归档 / 置顶状态放回去（恢复会话，或删除失败回滚时使用）。
+ * @param {any} ctx
+ * @param {string} sid
+ * @param {{ archived?: boolean, pinned?: boolean } | null} flags
+ * @returns {Promise<{ restored: { archived: boolean, pinned: boolean }, errors: string[] }>}
+ */
+async function restoreWorkspaceFlags(ctx, sid, flags) {
+  const restored = { archived: false, pinned: false }
+  const errors = []
+  if (!flags || (!flags.archived && !flags.pinned)) return { restored, errors }
+
+  const registry = registryOf(ctx)
+  if (!registry) {
+    errors.push('找不到工作区注册表')
+    return { restored, errors }
+  }
+
+  if (flags.archived) {
+    if (typeof registry.archiveSession !== 'function') {
+      errors.push('当前 DSH 没有 archiveSession 接口')
+    } else {
+      try {
+        await registry.archiveSession(sid)
+        restored.archived = true
+      } catch (error) {
+        errors.push('恢复归档状态失败：' + String((error && error.message) || error))
+      }
+    }
+    return { restored, errors }
+  }
+
+  if (flags.pinned) {
+    if (typeof registry.pinSession !== 'function') {
+      errors.push('当前 DSH 没有 pinSession 接口')
+    } else {
+      try {
+        await registry.pinSession(sid)
+        restored.pinned = true
+      } catch (error) {
+        errors.push('恢复置顶状态失败：' + String((error && error.message) || error))
+      }
+    }
+  }
+
+  return { restored, errors }
+}
+
+/**
  * 会话的两个状态，必须分开看：
  *
  *   open   —— 内存里有没有它的句柄，也就是说它**开着**（标签页/面板里挂着）。
@@ -920,6 +1043,7 @@ async function analyze(ctx, sid) {
   const probe = await callBin('probe', { path: dir })
   const volumeIssue = probe.ok ? volumeProblem(probe) : null
   const ws = workspaceOf(ctx, sid)
+  const flags = workspaceFlagsOf(ctx, sid)
   const cache = projCacheFile(sid)
   const cacheExists = existsSync(cache)
   const attachments = await attachmentsOf(dir)
@@ -980,6 +1104,8 @@ async function analyze(ctx, sid) {
     workspaceId: ws ? ws.id : null,
     workspaceTitle: ws ? String(ws.title || '') : '',
     beforeSid: at >= 0 && at + 1 < ids.length ? ids[at + 1] : null,
+    wasArchived: flags.archived,
+    wasPinned: flags.pinned,
     attachmentCount: attachments.ids.length,
     attachmentIds: attachments.ids,
     exclusiveIds,
@@ -1097,6 +1223,19 @@ async function finalizeManifest(ctx, sid, manifest, paths, logger) {
     // 摘不掉不影响文件已经在回收站里的事实
   }
 
+  const flags = {
+    archived: manifest.wasArchived === true,
+    pinned: manifest.wasPinned === true && manifest.wasArchived !== true,
+  }
+  try {
+    const cleared = await clearWorkspaceFlags(ctx, sid, flags)
+    if (cleared.errors.length > 0) {
+      logger?.warn?.('dsh-recycle-center: 补完删除时清理归档/置顶状态失败 ' + sid + '：' + cleared.errors.join('；'))
+    }
+  } catch {
+    // 状态清理失败不阻止文件已经在回收站里的事实
+  }
+
   if ((await readRecord(sid)) === null) {
     const record = {
       version: RECORD_VERSION,
@@ -1108,6 +1247,9 @@ async function finalizeManifest(ctx, sid, manifest, paths, logger) {
       beforeSid: typeof manifest.beforeSid === 'string' ? manifest.beforeSid : null,
       deletedAt: Number(manifest.deletedAt) || Date.now(),
       expiresAt: Number(manifest.expiresAt) || Date.now() + RETENTION_MS,
+      bytes: typeof manifest.bytes === 'number' && Number.isFinite(manifest.bytes) && manifest.bytes >= 0 ? manifest.bytes : null,
+      wasArchived: flags.archived,
+      wasPinned: flags.pinned,
       attempts: 0,
       attachments: normalizeRecordAttachments(manifest.attachments),
     }
@@ -1237,6 +1379,8 @@ async function removeSession(ctx, sid, title) {
   const keptShared = [...shared.entries()].map(([id, sessions]) => ({ id, sessions, match: 'content-block' }))
   const artifacts = []
   for (const id of exclusive) artifacts.push(...await attachmentArtifacts(id))
+  let movedBytes = Number(info.bytes) || 0
+  for (const artifact of artifacts) movedBytes += await sizeOf(artifact)
 
   // 全部要搬走的东西：会话目录 + 索引文件 + 只属于它的附件产物
   const targets = [info.dir]
@@ -1244,6 +1388,7 @@ async function removeSession(ctx, sid, title) {
   targets.push(...artifacts)
 
   const ws = workspaceOf(ctx, sid)
+  const flags = workspaceFlagsOf(ctx, sid)
   const startedAt = Date.now()
 
   // ① 先写清单：这是「我打算删这些」的凭据。
@@ -1260,6 +1405,9 @@ async function removeSession(ctx, sid, title) {
     beforeSid: info.beforeSid,
     deletedAt: startedAt,
     expiresAt: startedAt + RETENTION_MS,
+    bytes: movedBytes,
+    wasArchived: flags.archived,
+    wasPinned: flags.pinned,
     paths: targets,
     attachments: {
       referenced: ids.length,
@@ -1274,15 +1422,36 @@ async function removeSession(ctx, sid, title) {
     return { ok: false, code: 'MANIFEST_FAILED', error: '写不下删除清单，未做任何改动：' + String((error && error.message) || error) }
   }
 
-  // ② 摘名单。失败 → 什么都没动，删掉清单直接报错。
+  // ② 先清掉归档 / 置顶成员关系。失败 → 尽量放回刚改动的状态，删掉清单直接报错。
+  const clearedFlags = await clearWorkspaceFlags(ctx, sid, flags)
+  if (clearedFlags.errors.length > 0) {
+    const back = await restoreWorkspaceFlags(ctx, sid, {
+      archived: flags.archived && clearedFlags.changed.archived,
+      pinned: flags.pinned && clearedFlags.changed.pinned,
+    })
+    await disposeManifest(sid)
+    const extra = back.errors.length > 0 ? '；恢复时又出错：' + back.errors.join('；') : ''
+    return {
+      ok: false,
+      code: 'STATE_CLEANUP_FAILED',
+      error: '清理归档/置顶状态失败，未做任何移动：' + clearedFlags.errors.join('；') + extra,
+    }
+  }
+
+  // ③ 摘名单。失败 → 放回已清理的归档/置顶状态，删掉清单直接报错。
   let detached = false
   if (ws) {
     try {
       await ws.detachSession(sid)
       detached = true
     } catch (error) {
+      const back = await restoreWorkspaceFlags(ctx, sid, {
+        archived: flags.archived && clearedFlags.changed.archived,
+        pinned: flags.pinned && clearedFlags.changed.pinned,
+      })
       await disposeManifest(sid)
-      return { ok: false, code: 'DETACH_FAILED', error: '从工作区名单里摘除失败，未做任何移动：' + String((error && error.message) || error) }
+      const extra = back.errors.length > 0 ? '；另有状态未能恢复：' + back.errors.join('；') : ''
+      return { ok: false, code: 'DETACH_FAILED', error: '从工作区名单里摘除失败，未做任何移动：' + String((error && error.message) || error) + extra }
     }
   }
 
@@ -1318,17 +1487,41 @@ async function removeSession(ctx, sid, title) {
   if (failed.length > 0) {
     // 回滚：把已经搬进去的逐个还原回原位，没搬的保持不动。
     const rollback = await rollbackRecycle(rows)
-    // 会话目录回到原位了才挂回工作区，避免留下指向空目录的幽灵条目。
+    const rollbackIssues = []
+    // 会话目录回到原位了才挂回工作区，并尽量放回删除前的位置。
     if (detached && ws && existsSync(info.dir)) {
-      try { await ws.attachSession(sid) } catch { /* 下面会如实说明 */ }
+      try {
+        await ws.attachSession(sid)
+        if (typeof ws.insertSessionBefore === 'function') {
+          try {
+            await ws.insertSessionBefore(sid, info.beforeSid === null ? undefined : info.beforeSid)
+          } catch (error) {
+            rollbackIssues.push('放回原位置失败：' + String((error && error.message) || error))
+          }
+        }
+      } catch (error) {
+        rollbackIssues.push('挂回工作区失败：' + String((error && error.message) || error))
+      }
+    } else if (detached && ws) {
+      rollbackIssues.push('会话目录没能还原，无法挂回工作区')
+    }
+    if (clearedFlags.changed.archived || clearedFlags.changed.pinned) {
+      const back = await restoreWorkspaceFlags(ctx, sid, {
+        archived: flags.archived && clearedFlags.changed.archived,
+        pinned: flags.pinned && clearedFlags.changed.pinned,
+      })
+      for (const message of back.errors) rollbackIssues.push(message)
     }
     await disposeManifest(sid)
     const detail = failed
       .map((path) => basename(path) + '：' + String((byPath.get(path) && (byPath.get(path).error || byPath.get(path).code)) || '未知原因'))
       .join('；')
-    const head = rollback.failed.length === 0
+    const problems = []
+    if (rollback.failed.length > 0) problems.push(rollback.failed.length + ' 个文件没能还原')
+    for (const issue of rollbackIssues) problems.push(issue)
+    const head = problems.length === 0
       ? '没能全部移进回收站，已完整回滚到删除前：'
-      : '没能全部移进回收站，回滚时有 ' + rollback.failed.length + ' 个文件没能还原：'
+      : '没能全部移进回收站，回滚未完全成功（' + problems.join('；') + '）：'
     return { ok: false, code: 'RECYCLE_FAILED', error: head + detail, rollback }
   }
 
@@ -1347,6 +1540,9 @@ async function removeSession(ctx, sid, title) {
     beforeSid: info.beforeSid,
     deletedAt: startedAt,
     expiresAt: startedAt + RETENTION_MS,
+    bytes: Number.isFinite(movedBytes) ? movedBytes : null,
+    wasArchived: flags.archived,
+    wasPinned: flags.pinned,
     attempts: 0,
     // 审计用：谁被搬走、谁被保留、被哪些会话以什么方式引用。
     // 旧记录没有这一块，读取时按空处理。
@@ -1469,27 +1665,61 @@ async function restoreSession(ctx, sid) {
   if (!isInside(sessionsRoot(), record.dir)) {
     return { ok: false, code: 'BAD_DIR', error: '记录里的原始目录不在会话存储根内，已拒绝恢复' }
   }
-  if (existsSync(record.dir)) {
-    return { ok: false, code: 'ALREADY_BACK', error: '原位置已经有同名目录了，先处理它再恢复' }
-  }
 
-  // 逐个从回收站取回；已经自己回来的就跳过。
-  // 记录文件是本地的普通文件，理论上可能被改过，所以每个路径都要再过一遍范围检查：
-  // 只允许会话存储根、索引目录、附件仓库这三处。
+  // 恢复前统一预检：路径必须在允许范围内、原位置不能有同名条目、不能有同 id 的活会话。
+  // 任何一项不通过都不移动任何文件。记录文件是本地的普通文件，理论上可能被改过，
+  // 所以每条路径都要再过一遍范围检查：只允许会话存储根、索引目录、附件仓库这三处。
   const allowedRoots = [
     sessionsRoot(),
     join(dshHome(), 'storages', 'session_projcache'),
     join(dshHome(), 'attachments', 'v1'),
   ]
-  const restored = []
-  const failures = []
-  for (const path of record.movedFiles) {
+  const paths = []
+  const seen = new Set()
+  const invalid = []
+  for (const path of [record.dir, ...record.movedFiles]) {
     if (typeof path !== 'string' || !allowedRoots.some((root) => isInside(root, path))) {
-      failures.push({ path: String(path), code: 'OUT_OF_SCOPE', error: '记录里的路径不在允许范围内，已跳过' })
+      invalid.push(String(path))
       continue
     }
+    if (seen.has(path)) continue
+    seen.add(path)
+    paths.push(path)
+  }
+  if (invalid.length > 0) {
+    return {
+      ok: false,
+      code: 'OUT_OF_SCOPE',
+      error: '删除记录里有不在允许范围内的路径，已拒绝恢复，未移动任何文件：' + invalid.map((path) => basename(path)).join('、'),
+      conflicts: invalid,
+      failures: invalid.map((path) => ({ path, code: 'OUT_OF_SCOPE', error: '记录里的路径不在允许范围内' })),
+    }
+  }
+  if (existsSync(record.dir)) {
+    return { ok: false, code: 'ALREADY_BACK', error: '原位置已经有同名目录了，先处理它再恢复' }
+  }
+  const occupied = paths.filter((path) => path !== record.dir && existsSync(path))
+  if (occupied.length > 0) {
+    return {
+      ok: false,
+      code: 'CONFLICT',
+      error: '恢复前检查发现原位置已有同名文件或目录，为避免覆盖，未移动任何文件：' + occupied.map((path) => basename(path)).join('、'),
+      conflicts: occupied,
+      failures: occupied.map((path) => ({ path, code: 'CONFLICT', error: '原位置已被占用' })),
+    }
+  }
+  const live = await liveness(ctx, sid)
+  if (live.open) {
+    return { ok: false, code: 'LIVE_SESSION', error: '这个会话 id 还有一个加载在内存里的实例，请重启 DSH 或释放它之后再恢复。' }
+  }
+
+  const restored = []
+  const failures = []
+  // 逐个从回收站取回。预检已经保证开始前这些位置都是空的；
+  // 循环中再出现同名条目说明被别的程序抢先占用，同样不覆盖。
+  for (const path of paths) {
     if (existsSync(path)) {
-      restored.push(path)
+      failures.push({ path, code: 'CONFLICT', error: '原位置已被占用（恢复过程中出现了同名条目）' })
       continue
     }
     // 回收站里记的是「原位置」的长路径。如果记录里存的是 8.3 短名
@@ -1540,6 +1770,13 @@ async function restoreSession(ctx, sid) {
     attachError = '删除时它就不在任何工作区里'
   }
 
+  // 再把归档 / 置顶状态放回去。即使工作区挂载失败，只要会话文件回来了就仍然尝试；
+  // 状态恢复失败只报告，不回滚已经完成的文件恢复。
+  const flagRestore = await restoreWorkspaceFlags(ctx, sid, {
+    archived: record.wasArchived === true,
+    pinned: record.wasPinned === true,
+  })
+
   // 恢复成功后不再往 restored/ 里留一份归档：这条记录也移进回收站，
   // 插件的状态目录里就什么都不剩。万一移不动（被占用等），退回本地归档，
   // 至少不会让一条已经恢复的记录重新出现在「可恢复」列表里。
@@ -1557,6 +1794,9 @@ async function restoreSession(ctx, sid) {
     reattached,
     positionRestored,
     attachError,
+    archivedRestored: flagRestore.restored.archived,
+    pinnedRestored: flagRestore.restored.pinned,
+    stateErrors: flagRestore.errors,
     recordCleared,
   }
 }
@@ -2232,6 +2472,7 @@ export function apply(ctx) {
         expiresAt: record.expiresAt,
         daysLeft: Math.max(0, Math.ceil((record.expiresAt - now) / 86400000)),
         inBin: !existsSync(record.dir),
+        bytes: record.bytes,
         files: record.movedFiles.length,
       }))
     sendJson(res, 200, { ok: true, entries, retentionDays: RETENTION_DAYS, swept: swept.settled })
@@ -2385,6 +2626,9 @@ export const internals = {
   recoverInterrupted,
   rollbackRecycle,
   writeManifest,
+  clearWorkspaceFlags,
+  restoreWorkspaceFlags,
+  workspaceFlagsOf,
   clearCache,
   clearOrphans,
   dshHome,
