@@ -139,3 +139,20 @@ test('workspaceFlagsOf / clear / restore：归档与置顶状态可读、可清�
   assert.deepEqual(restoredPin.errors, [])
   assert.ok(state.pinned.includes('session-flag-b'))
 })
+
+test('恢复中的记录会被拒绝再次恢复，并可由启动收尾清除标记', async () => {
+  const sid = 'session-restore-journal'
+  const dir = join(home, 'sessions', '--p--', sid)
+  const record = makeRecord(sid, dir, [dir])
+  record.restoreInProgress = true
+  await internals.writeRecord(record)
+
+  const refused = await internals.restoreSession(ctx, sid)
+  assert.equal(refused.ok, false)
+  assert.equal(refused.code, 'RESTORE_IN_PROGRESS')
+
+  const recovered = await internals.recoverInterruptedRestores(null)
+  assert.equal(recovered.count, 1)
+  const read = await internals.readRecord(sid)
+  assert.equal(read.restoreInProgress, false)
+})

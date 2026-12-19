@@ -22,7 +22,7 @@ const plugin = spec.factory((id) => {
 const helpers = plugin.__test
 assert.ok(helpers, '测试开关打开时应暴露纯函数')
 
-const { nameInitial, sortEntries, buildGroups, dateGroupLabel, sizeGroupLabel } = helpers
+const { nameInitial, sortEntries, buildGroups, dateGroupLabel, sizeGroupLabel, matchesSearch } = helpers
 
 test('nameInitial：英文首字母、汉字拼音首字母、数字归 #', () => {
   assert.equal(nameInitial('Apple'), 'A')
@@ -103,4 +103,17 @@ test('分组：顺序固定（名称 A→Z、日期 新→旧、大小 小→大
   assert.equal(none.length, 1)
   assert.equal(none[0].label, '')
   assert.equal(none[0].entries.length, 3)
+})
+
+test('搜索：支持标题原文、会话 id、拼音首字母与完整拼音', () => {
+  const entry = { sid: 'session-search-a', title: '张三' }
+  assert.equal(matchesSearch(entry, '张'), true)
+  assert.equal(matchesSearch(entry, 'zs'), true)
+  assert.equal(matchesSearch(entry, 'zhangsan'), true)
+  assert.equal(matchesSearch(entry, 'zhang san'), true)
+  assert.equal(matchesSearch(entry, 'ZHANG'), true)
+  assert.equal(matchesSearch(entry, 'session-search-a'), true)
+  assert.equal(matchesSearch(entry, '李'), false)
+  assert.equal(matchesSearch({ sid: 'session-search-b', title: 'Hello' }, 'hel'), true)
+  assert.equal(matchesSearch(entry, '   '), true)
 })

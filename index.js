@@ -30,6 +30,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { callBin } from './lib/bin.js'
+import { binItemKey, isSessionBinItem, matchBinItem, restoreBlockReason } from './lib/binlist.js'
 import { attachmentIdsOfEvents, normalizeAttachmentId, parseLogEvents, readLogFile } from './lib/logtext.js'
 import { isSafeSessionId, isInside } from './lib/safety.js'
 
@@ -272,6 +273,40 @@ function filterManifestPaths(paths, roots) {
   return kept
 }
 
+/* ── Windows 回收站核对 ───────────────────────────────────────────────── */
+
+/** 本插件允许涉及的三处根目录（会话 / 投影索引 / 附件仓库）。 */
+function managedRoots() {
+  return [
+    sessionsRoot(),
+    join(dshHome(), 'storages', 'session_projcache'),
+    join(dshHome(), 'attachments', 'v1'),
+  ]
+}
+
+/**
+ * 枚举 Windows 回收站中与本插件有关的条目。
+ * @param {string[]} [roots]
+ * @returns {Promise<{ ok: boolean, items: Array<Record<string, any>>, code?: string, error?: string }>}
+ */
+async function listBinItems(roots = managedRoots()) {
+  const result = await callBin('bin-list', { roots })
+  if (!result || result.ok !== true) {
+    return {
+      ok: false,
+      items: [],
+      code: (result && result.code) || 'BIN_LIST_FAILED',
+      error: String((result && (result.error || result.code)) || '读不到 Windows 回收站列表'),
+    }
+  }
+  return { ok: true, items: Array.isArray(result.items) ? result.items : [] }
+}
+
+/** Shell 的删除日期有时带方向控制字符，显示前清掉。 */
+function cleanBinDeletedText(text) {
+  return String(text || '').replace(/[\u200e\u200f\u202a-\u202e]/g, '').trim()
+}
+
 /* ── 会话锁（禁止删除） ─────────────────────────────────────────────── */
 
 /** 会话锁名单文件：插件自己的小型持久化状态，不包含对话内容。 */
@@ -382,6 +417,7 @@ function recordPath(sid) {
  * @property {number|null} bytes 删除时移走的总字节数（旧记录没有这个字段）
  * @property {boolean} wasArchived 删除前是否处于归档状态
  * @property {boolean} wasPinned 删除前是否处于置顶状态
+ * @property {boolean} restoreInProgress 是否有一次恢复刚开始就中断了（用于启动时回滚半恢复状态）
  */
 
 /**
@@ -421,6 +457,7 @@ function normalizeRecord(raw) {
     bytes: typeof raw.bytes === 'number' && Number.isFinite(raw.bytes) && raw.bytes >= 0 ? raw.bytes : null,
     wasArchived: raw.wasArchived === true,
     wasPinned: raw.wasPinned === true,
+    restoreInProgress: raw.restoreInProgress === true,
     attachments: normalizeRecordAttachments(raw.attachments),
   }
 }
@@ -654,6 +691,29 @@ async function logFileIn(dir) {
 }
 
 /**
+ * 从会话日志的 session 头里读 cwd（用于在删除记录丢失时重新挂回工作区）。
+ * @param {string} dir
+ * @returns {Promise<string | null>}
+ */
+async function readSessionCwd(dir) {
+  const logPath = await logFileIn(dir)
+  if (!logPath) return null
+  try {
+    const log = await readLogFile(logPath)
+    if (!log || !log.complete) return null
+    const events = parseLogEvents(log.text)
+    for (const event of events) {
+      if (event && event.type === 'session' && typeof event.cwd === 'string' && event.cwd.trim() !== '') {
+        return event.cwd.trim()
+      }
+    }
+  } catch {
+    // 读不出 cwd 就不挂工作区，文件仍然已经找回来了
+  }
+  return null
+}
+
+/**
  * 一个附件摘要在磁盘上可能对应的全部产物。
  *
  * DSH 的附件是内容寻址的，同一个摘要可能出现在三处：
@@ -665,16 +725,20 @@ async function logFileIn(dir) {
  * @param {string} sha 附件摘要（64 位小写十六进制）
  * @returns {Promise<string[]>}
  */
-async function attachmentArtifacts(sha) {
+function attachmentCandidatePaths(sha) {
   const digest = normalizeAttachmentId(sha)
   if (digest === null) return []
   const base = join(dshHome(), 'attachments', 'v1')
   const prefix = digest.slice(0, 2)
-  const candidates = [
+  return [
     join(base, 'objects', prefix, digest),
     join(base, 'file-objects', prefix, digest),
     join(base, 'files', prefix, digest),
   ]
+}
+
+async function attachmentArtifacts(sha) {
+  const candidates = attachmentCandidatePaths(sha)
   const found = []
   for (const path of candidates) {
     // 同样是 lstat：只认真正的文件/目录，链接一律跳过。
@@ -1368,6 +1432,39 @@ async function rollbackRecycle(rows) {
 }
 
 /**
+ * 删除后的双端核对：每个目标都必须满足
+ *   1. 原位置已经不存在；
+ *   2. Windows 回收站里能按原名/原位置找到它。
+ *
+ * 任何一条不满足都返回失败，由调用方决定回滚。
+ * @param {string[]} paths
+ * @returns {Promise<{ ok: boolean, failures: Array<{ path: string, code: string, error: string }> }>}
+ */
+async function verifyDeletedTargets(paths) {
+  const unique = [...new Set(paths)]
+  const failures = []
+  const bin = await listBinItems(managedRoots())
+  for (const path of unique) {
+    if (existsSync(path)) {
+      failures.push({ path, code: 'ORIGINAL_REMAINS', error: '原位置仍然存在' })
+      continue
+    }
+    if (!bin.ok) {
+      failures.push({ path, code: 'BIN_LIST_FAILED', error: '读不到 Windows 回收站列表：' + bin.error })
+      continue
+    }
+    const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
+    const match = matchBinItem(bin.items, path, parent)
+    if (match.status === 'none') {
+      failures.push({ path, code: 'BIN_NOT_FOUND', error: 'Windows 回收站里找不到这个条目' })
+    } else if (match.status === 'ambiguous') {
+      failures.push({ path, code: 'BIN_AMBIGUOUS', error: 'Windows 回收站里有多份同名条目，无法确认这一份' })
+    }
+  }
+  return { ok: failures.length === 0, failures }
+}
+
+/**
  * 读回一份待办清单；不存在、损坏或 sid 对不上都返回 null。
  *
  * @param {string} sid
@@ -1669,9 +1766,9 @@ async function removeSession(ctx, sid, title) {
   const byPath = new Map(rows.map((row) => [row.path, row]))
   const failed = targets.filter((path) => !(byPath.get(path) && byPath.get(path).ok))
 
-  if (failed.length > 0) {
-    // 回滚：把已经搬进去的逐个还原回原位，没搬的保持不动。
-    const rollback = await rollbackRecycle(rows)
+  // 把一次失败的删除回滚到删除前：文件送回原位、工作区位置、归档/置顶状态。
+  const rollbackState = async (rollbackRows) => {
+    const rollback = await rollbackRecycle(rollbackRows)
     const rollbackIssues = []
     // 会话目录回到原位了才挂回工作区，并尽量放回删除前的位置。
     if (detached && ws && existsSync(info.dir)) {
@@ -1698,6 +1795,12 @@ async function removeSession(ctx, sid, title) {
       for (const message of back.errors) rollbackIssues.push(message)
     }
     await disposeManifest(sid)
+    return { rollback, rollbackIssues }
+  }
+
+  if (failed.length > 0) {
+    // 回滚：把已经搬进去的逐个还原回原位，没搬的保持不动。
+    const { rollback, rollbackIssues } = await rollbackState(rows)
     const detail = failed
       .map((path) => basename(path) + '：' + String((byPath.get(path) && (byPath.get(path).error || byPath.get(path).code)) || '未知原因'))
       .join('；')
@@ -1715,12 +1818,30 @@ async function removeSession(ctx, sid, title) {
   const extraMoved = wasLive ? await recycleResurrected(targets) : []
   const unexpected = extraMoved.filter((path) => path !== info.cache)
 
+  // 删除后双端核对：原位置必须消失，Windows 回收站里必须能找到。
+  // 任何一项不满足就按失败回滚，绝不写一条“成功”记录。
+  const finalPaths = [...new Set([...targets, ...extraMoved])]
+  const verified = await verifyDeletedTargets(finalPaths)
+  if (!verified.ok) {
+    const { rollback, rollbackIssues } = await rollbackState(finalPaths.map((path) => ({ path, ok: true })))
+    const detail = verified.failures
+      .map((failure) => basename(failure.path) + '：' + String(failure.error || failure.code || '核对失败'))
+      .join('；')
+    const problems = []
+    if (rollback.failed.length > 0) problems.push(rollback.failed.length + ' 个文件没能还原')
+    for (const issue of rollbackIssues) problems.push(issue)
+    const head = problems.length === 0
+      ? '删除后核对失败，已回滚到删除前：'
+      : '删除后核对失败，回滚未完全成功（' + problems.join('；') + '）：'
+    return { ok: false, code: 'VERIFY_FAILED', error: head + detail, rollback, verify: { failures: verified.failures } }
+  }
+
   const record = {
     version: RECORD_VERSION,
     sid,
     title: String(title || sid).slice(0, 200),
     dir: info.dir,
-    movedFiles: [...new Set([...targets, ...extraMoved])],
+    movedFiles: finalPaths,
     workspaceId: ws ? String(ws.id) : null,
     beforeSid: info.beforeSid,
     deletedAt: startedAt,
@@ -1847,6 +1968,9 @@ async function restoreSession(ctx, sid) {
   const record = await readRecord(sid)
   if (!record) return { ok: false, code: 'NOT_TRACKED', error: '没有这个会话的删除记录（可能已超过 7 天，或不是本插件删的）' }
   if (Date.now() > record.expiresAt) return { ok: false, code: 'EXPIRED', error: '已超过 7 天保留期，这条记录不再支持恢复' }
+  if (record.restoreInProgress === true) {
+    return { ok: false, code: 'RESTORE_IN_PROGRESS', error: '上一次恢复没有完成；记录仍然保留，请重启 DSH 让它回滚半恢复的文件后再试。' }
+  }
   if (!isInside(sessionsRoot(), record.dir)) {
     return { ok: false, code: 'BAD_DIR', error: '记录里的原始目录不在会话存储根内，已拒绝恢复' }
   }
@@ -1854,11 +1978,7 @@ async function restoreSession(ctx, sid) {
   // 恢复前统一预检：路径必须在允许范围内、原位置不能有同名条目、不能有同 id 的活会话。
   // 任何一项不通过都不移动任何文件。记录文件是本地的普通文件，理论上可能被改过，
   // 所以每条路径都要再过一遍范围检查：只允许会话存储根、索引目录、附件仓库这三处。
-  const allowedRoots = [
-    sessionsRoot(),
-    join(dshHome(), 'storages', 'session_projcache'),
-    join(dshHome(), 'attachments', 'v1'),
-  ]
+  const allowedRoots = managedRoots()
   const paths = []
   const seen = new Set()
   const invalid = []
@@ -1898,6 +2018,53 @@ async function restoreSession(ctx, sid) {
     return { ok: false, code: 'LIVE_SESSION', error: '这个会话 id 还有一个加载在内存里的实例，请重启 DSH 或释放它之后再恢复。' }
   }
 
+  // 再查一遍 Windows 回收站：每个待还原条目都必须还在，并且有「还原」动作。
+  // 这一步仍然在任何移动之前完成；缺任何一项就整条拒绝。
+  const bin = await listBinItems(allowedRoots)
+  if (!bin.ok) {
+    return {
+      ok: false,
+      code: 'BIN_LIST_FAILED',
+      error: '读不到 Windows 回收站列表，无法确认要恢复的条目都还在，已拒绝恢复，未移动任何文件：' + bin.error,
+      failures: [],
+    }
+  }
+  const binFailures = []
+  for (const path of paths) {
+    const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
+    const match = matchBinItem(bin.items, path, parent)
+    const reason = restoreBlockReason(match)
+    if (reason !== null) {
+      binFailures.push({
+        path,
+        code: match.status === 'none' ? 'NOT_IN_BIN' : match.status === 'ambiguous' ? 'AMBIGUOUS_BIN' : 'NO_RESTORE_VERB',
+        error: reason,
+      })
+    }
+  }
+  if (binFailures.length > 0) {
+    return {
+      ok: false,
+      code: 'BIN_PRECHECK_FAILED',
+      error: '恢复前检查 Windows 回收站发现：'
+        + binFailures.map((failure) => basename(failure.path) + '：' + failure.error).join('；')
+        + '。未移动任何文件。',
+      failures: binFailures,
+    }
+  }
+
+  // 在移动第一个文件之前把“恢复进行中”写进记录：
+  // 进程中途崩溃时，下次启动就知道要把已经还原的文件送回回收站，而不是留下半恢复状态。
+  try {
+    await writeRecord({ ...record, restoreInProgress: true })
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'RESTORE_JOURNAL_FAILED',
+      error: '没能记录恢复状态，未做任何移动：' + String((error && error.message) || error),
+    }
+  }
+
   const restored = []
   const failures = []
   // 逐个从回收站取回。预检已经保证开始前这些位置都是空的；
@@ -1916,14 +2083,39 @@ async function restoreSession(ctx, sid) {
     else failures.push({ path, code: result.code || 'RESTORE_FAILED', error: result.error })
   }
 
-  if (!existsSync(record.dir)) {
-    const first = failures[0]
-    const reason = first && first.code === 'NOT_IN_BIN'
-      ? '回收站里找不到这个目录了（可能被清空，或已经被手动还原过）'
-      : first && first.code === 'NO_RESTORE_VERB'
-        ? '回收站条目上没有找到「还原」动作，请手动在资源管理器里还原'
-        : '从回收站还原失败：' + String((first && (first.error || first.code)) || '未知原因')
-    return { ok: false, code: (first && first.code) || 'RESTORE_FAILED', error: reason, failures }
+  if (failures.length > 0) {
+    // 事务回滚：把已经取回的文件重新送回回收站，让记录保持可重试的“已删除”状态。
+    if (restored.length > 0) {
+      await callBin('recycle', { paths: restored })
+    }
+    // 只看这次恢复过程中确实搬出来的文件；预检之后才出现的占用不是我们搬的，不能记成回滚失败。
+    const remaining = restored.filter((path) => existsSync(path))
+    const detail = failures
+      .map((failure) => basename(failure.path) + '：' + String(failure.error || failure.code || '未知原因'))
+      .join('；')
+    if (remaining.length === 0) {
+      try {
+        await writeRecord({ ...record, restoreInProgress: false })
+      } catch {
+        // 写不回也没关系：启动恢复会看到 restoreInProgress 并把残留收尾
+      }
+      return {
+        ok: false,
+        code: failures[0].code || 'RESTORE_FAILED',
+        error: '从回收站还原失败，已回滚到恢复前（文件仍在 Windows 回收站里）：' + detail,
+        failures,
+        rollback: { restored, failed: [] },
+      }
+    }
+    return {
+      ok: false,
+      code: 'RESTORE_ROLLBACK_FAILED',
+      error: '恢复失败，且有 ' + remaining.length + ' 个文件没能放回 Windows 回收站：'
+        + remaining.map((path) => basename(path)).join('、')
+        + '。记录保留，重启 DSH 后会再次尝试收尾。',
+      failures,
+      rollback: { restored, failed: remaining },
+    }
   }
 
   // 文件回来了，再挂回工作区，并尽量放回原来的位置。
@@ -1986,6 +2178,405 @@ async function restoreSession(ctx, sid) {
   }
 }
 
+/**
+ * 启动时收尾上次没完成的恢复。
+ *
+ * 记录里带着 restoreInProgress=true 说明恢复在移动文件途中被打断。事务语义要求
+ * 回到「已删除、可重试」的状态：把已经回到原位的文件重新送进 Windows 回收站，
+ * 顺便撤销可能已经挂回的工作区和归档/置顶状态，并保留删除记录。
+ *
+ * @param {any} ctx
+ * @param {any} [logger]
+ * @returns {Promise<{ count: number }>}
+ */
+async function recoverInterruptedRestores(ctx, logger) {
+  let records
+  try {
+    records = await listRecords()
+  } catch {
+    return { count: 0 }
+  }
+  const allowed = managedRoots()
+  let count = 0
+  for (const record of records) {
+    if (record.restoreInProgress !== true) continue
+    const candidates = [...new Set([record.dir, ...record.movedFiles])]
+      .filter((path) => typeof path === 'string' && allowed.some((root) => isInside(root, path)))
+    const existing = candidates.filter((path) => existsSync(path))
+    if (existing.length > 0) {
+      await callBin('recycle', { paths: existing })
+    }
+    const still = candidates.filter((path) => existsSync(path))
+    if (still.length > 0) {
+      try {
+        logger?.warn?.('dsh-recycle-center: 恢复回滚未完成，保留记录 ' + record.sid + '：' + still.map((path) => basename(path)).join('、'))
+      } catch {
+        // ignore
+      }
+      continue
+    }
+    if (ctx) {
+      try {
+        const ws = workspaceOf(ctx, record.sid)
+        if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(record.sid)) {
+          await ws.detachSession(record.sid)
+        }
+      } catch {
+        // 撤销挂载失败不阻止把记录恢复成可重试状态
+      }
+      try {
+        const current = workspaceFlagsOf(ctx, record.sid)
+        if (current.archived || current.pinned) {
+          await clearWorkspaceFlags(ctx, record.sid, current)
+        }
+      } catch {
+        // 同上
+      }
+    }
+    try {
+      await writeRecord({ ...record, restoreInProgress: false })
+      count += 1
+    } catch (error) {
+      try {
+        logger?.warn?.('dsh-recycle-center: 清理恢复标记失败 ' + record.sid + '：' + String((error && error.message) || error))
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return { count }
+}
+
+/**
+ * 从 Windows 回收站找回一个已经没有删除记录的 DSH 会话。
+ *
+ * 枚举和核对都在服务端完成：客户端只提交会话 id 和一个不可逆的条目 key。
+ * 先还原会话目录，再尝试补回索引、日志里引用的附件，最后按日志 cwd 挂回工作区。
+ * 会话目录是主目标；个别附件找不到会如实写进结果，不会谎报。
+ *
+ * @param {any} ctx
+ * @param {string} sid
+ * @param {unknown} key
+ */
+async function restoreBinSession(ctx, sid, key) {
+  if (!isSafeSessionId(sid)) return { ok: false, code: 'BAD_ID', error: '会话 id 不合法' }
+  if (await readRecord(sid)) {
+    return { ok: false, code: 'TRACKED', error: '这个会话还有删除记录，请使用列表里的「恢复」按钮。' }
+  }
+  if ((await findSessionDirs(sid)).length > 0) {
+    return { ok: false, code: 'ALREADY_BACK', error: '这个会话目录已经回到原位了，请刷新页面查看。' }
+  }
+  const live = await liveness(ctx, sid)
+  if (live.open) {
+    return { ok: false, code: 'LIVE_SESSION', error: '这个会话 id 还有一个加载在内存里的实例，请重启 DSH 后再恢复。' }
+  }
+
+  const bin = await listBinItems(managedRoots())
+  if (!bin.ok) {
+    return { ok: false, code: 'BIN_LIST_FAILED', error: '读不到 Windows 回收站列表：' + bin.error }
+  }
+  const candidates = bin.items.filter((item) => isSessionBinItem(item, sessionsRoot()) && String(item.name) === sid)
+  if (candidates.length === 0) {
+    return { ok: false, code: 'NOT_IN_BIN', error: 'Windows 回收站里已经没有这个会话目录了。' }
+  }
+  let picked = candidates
+  if (typeof key === 'string' && key !== '') {
+    const keyed = candidates.filter((item) => binItemKey(item) === key)
+    if (keyed.length === 0) {
+      return { ok: false, code: 'BIN_ITEM_CHANGED', error: '回收站里的这个条目已经变化，请刷新页面后重试。' }
+    }
+    picked = keyed
+  }
+  if (picked.length !== 1) {
+    return { ok: false, code: 'AMBIGUOUS_BIN', error: '回收站里有多个同名会话目录，请刷新页面后重新选择。' }
+  }
+  const item = picked[0]
+  if (item.hasRestore !== true) {
+    return { ok: false, code: 'NO_RESTORE_VERB', error: '回收站条目上没有找到「还原」动作，请手动在资源管理器里还原。' }
+  }
+  const dir = join(String(item.location || ''), String(item.name || ''))
+  if (!isInside(sessionsRoot(), dir)) {
+    return { ok: false, code: 'BAD_DIR', error: '回收站条目的原位置不在会话存储目录内，已拒绝恢复。' }
+  }
+  if (existsSync(dir)) {
+    return { ok: false, code: 'ALREADY_BACK', error: '这个会话目录已经回到原位了，请刷新页面查看。' }
+  }
+
+  const title = (await titleFromBinCache(bin.items, sid)) || sid
+  const restored = []
+  const warnings = []
+
+  const restoredDir = await callBin('restore', {
+    physical: String(item.physical || ''),
+    name: String(item.name || ''),
+    location: String(item.location || ''),
+  })
+  if (!restoredDir || restoredDir.ok !== true || !existsSync(dir)) {
+    return {
+      ok: false,
+      code: (restoredDir && restoredDir.code) || 'RESTORE_FAILED',
+      error: '从回收站还原会话目录失败：' + String((restoredDir && (restoredDir.reason || restoredDir.error || restoredDir.code)) || '未知原因'),
+    }
+  }
+  restored.push(dir)
+
+  // 索引文件（投影缓存）不是必需的，但能一起找回就一起找回。
+  const cachePath = projCacheFile(sid)
+  if (!existsSync(cachePath)) {
+    const match = matchBinItem(bin.items, cachePath, dirname(cachePath))
+    if (restoreBlockReason(match) === null) {
+      const result = await callBin('restore', { name: basename(cachePath), location: dirname(cachePath) })
+      if (result && result.ok === true && existsSync(cachePath)) restored.push(cachePath)
+      else warnings.push('索引文件没能还原：' + String((result && (result.reason || result.error || result.code)) || '未知原因'))
+    }
+  }
+
+  // 从还原出来的会话日志读附件引用，把仍在回收站里的附件产物一并取回。
+  const scan = await attachmentsOf(dir)
+  const restoredAttachmentIds = new Set()
+  const missingAttachments = []
+  if (scan.ok) {
+    for (const id of scan.ids) {
+      let foundAny = false
+      for (const target of attachmentCandidatePaths(id)) {
+        if (existsSync(target)) {
+          foundAny = true
+          continue
+        }
+        const match = matchBinItem(bin.items, target, dirname(target))
+        if (restoreBlockReason(match) !== null) continue
+        const result = await callBin('restore', { name: basename(target), location: dirname(target) })
+        if (result && result.ok === true && existsSync(target)) {
+          restored.push(target)
+          foundAny = true
+          restoredAttachmentIds.add(id)
+        }
+      }
+      if (!foundAny) missingAttachments.push(id)
+    }
+  } else {
+    warnings.push('没能扫描会话日志，未尝试找回附件：' + String(scan.reason || '未知原因'))
+  }
+
+  // 从会话日志头拿 cwd，尝试挂回它原来所属的工作区。
+  let reattached = false
+  let attachError = null
+  const cwd = await readSessionCwd(dir)
+  if (cwd === null) {
+    attachError = '会话日志里没有可用的工作区路径'
+  } else {
+    const registry = registryOf(ctx)
+    let ws = null
+    try {
+      if (registry && typeof registry.resolveByPath === 'function') ws = await registry.resolveByPath(cwd)
+    } catch {
+      ws = null
+    }
+    if (!ws && registry && typeof registry.list === 'function') {
+      try {
+        const lower = cwd.toLowerCase()
+        ws = registry.list().find((candidate) => String(candidate.path || '').toLowerCase() === lower)
+      } catch {
+        ws = null
+      }
+    }
+    if (ws && typeof ws.attachSession === 'function') {
+      try {
+        await ws.attachSession(sid)
+        reattached = true
+      } catch (error) {
+        attachError = String((error && error.message) || error)
+      }
+    } else {
+      attachError = '找不到 cwd 对应的工作区'
+    }
+  }
+
+  return {
+    ok: true,
+    sessionId: sid,
+    title,
+    dir,
+    restored,
+    restoredAttachments: restoredAttachmentIds.size,
+    missingAttachments: missingAttachments.slice(0, 50),
+    missingAttachmentCount: missingAttachments.length,
+    warnings,
+    reattached,
+    attachError,
+  }
+}
+
+/**
+ * 把一条「目录已经回到原位」的记录挂回工作区，并恢复归档 / 置顶状态。
+ * 不会移动任何文件。
+ * @param {any} ctx
+ * @param {Record<string, any>} record
+ */
+async function reattachRestoredRecord(ctx, record) {
+  const sid = record.sid
+  let reattached = false
+  let positionRestored = false
+  let attachError = null
+  if (record.workspaceId) {
+    const registry = registryOf(ctx)
+    const ws = registry && typeof registry.get === 'function' ? registry.get(record.workspaceId) : undefined
+    if (ws && typeof ws.attachSession === 'function') {
+      try {
+        await ws.attachSession(sid)
+        reattached = true
+        if (typeof ws.insertSessionBefore === 'function') {
+          try {
+            await ws.insertSessionBefore(sid, record.beforeSid === null ? undefined : record.beforeSid)
+            positionRestored = true
+          } catch {
+            // 原位置的锚点会话可能已经不在了
+          }
+        }
+      } catch (error) {
+        attachError = String((error && error.message) || error)
+      }
+    } else {
+      attachError = '原来的工作区已经不在了'
+    }
+  } else {
+    attachError = '删除时它就不在任何工作区里'
+  }
+  const flags = await restoreWorkspaceFlags(ctx, sid, {
+    archived: record.wasArchived === true,
+    pinned: record.wasPinned === true,
+  })
+  return {
+    reattached,
+    positionRestored,
+    attachError,
+    archivedRestored: flags.restored.archived,
+    pinnedRestored: flags.restored.pinned,
+    stateErrors: flags.errors,
+  }
+}
+
+/**
+ * 用户在资源管理器里手动还原了会话目录：尽量把其余文件也从回收站补齐，
+ * 挂回工作区、恢复状态，然后归档这条记录（页面不再显示它）。
+ * @param {any} ctx
+ * @param {Record<string, any>} record
+ * @param {Array<Record<string, any>>} binItems
+ */
+async function adoptManuallyRestoredRecord(ctx, record, binItems) {
+  const allowed = managedRoots()
+  let restoredMissing = 0
+  const missingFiles = []
+  for (const path of record.movedFiles) {
+    if (typeof path !== 'string' || existsSync(path)) continue
+    if (!allowed.some((root) => isInside(root, path))) {
+      missingFiles.push(basename(path))
+      continue
+    }
+    const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
+    const match = matchBinItem(binItems, path, parent)
+    if (restoreBlockReason(match) !== null) {
+      missingFiles.push(basename(path))
+      continue
+    }
+    const result = await callBin('restore', { name: basename(path), location: parent })
+    if (result && result.ok === true && existsSync(path)) restoredMissing += 1
+    else missingFiles.push(basename(path))
+  }
+  const attach = await reattachRestoredRecord(ctx, record)
+  try {
+    await archiveRecord(record)
+  } catch {
+    // 归档失败最多让记录多显示一次，不影响已还原的文件
+  }
+  return { restoredMissing, missingFiles, ...attach }
+}
+
+/**
+ * 刷新回收站页面时与 Windows 回收站同步：
+ *   · 目录已经回到原位 → 当作手动还原，补齐文件、挂回工作区、归档记录；
+ *   · 目录已不在 Windows 回收站里（被清空/删除）→ 归档记录，不再显示；
+ *   · 收集回收站里没有对应记录的 DSH 会话，供「从 Windows 回收站找回」。
+ *
+ * 只在页面加载/刷新调用；页面已经打开时不会主动推送更新。
+ * @param {any} ctx
+ */
+async function syncRecordsWithWindows(ctx) {
+  const records = await listRecords()
+  const bin = await listBinItems(managedRoots())
+  if (!bin.ok) {
+    return { binOk: false, binError: bin.error, records, discoveries: [], manualRestored: [], binRemoved: [] }
+  }
+
+  const kept = []
+  const manualRestored = []
+  const binRemoved = []
+  for (const record of records) {
+    if (record.restoreInProgress === true) {
+      kept.push(record)
+      continue
+    }
+    if (existsSync(record.dir)) {
+      let adopted = null
+      try {
+        adopted = await adoptManuallyRestoredRecord(ctx, record, bin.items)
+      } catch (error) {
+        adopted = { error: String((error && error.message) || error) }
+        try { await archiveRecord(record) } catch { /* ignore */ }
+      }
+      manualRestored.push({ sid: record.sid, title: record.title, ...adopted })
+      continue
+    }
+    const parent = await fsp.realpath(dirname(record.dir)).catch(() => dirname(record.dir))
+    const match = matchBinItem(bin.items, record.dir, parent)
+    if (match.status === 'none' || match.status === 'ambiguous') {
+      try {
+        await archiveRecord(record)
+        binRemoved.push({ sid: record.sid, status: match.status })
+      } catch {
+        kept.push(record)
+      }
+      continue
+    }
+    kept.push(record)
+  }
+
+  // 回收站里存在、但本插件没有有效记录（过期/重装/手动删除）的 DSH 会话。
+  const exclude = new Set(records.map((record) => record.sid))
+  const titleCache = new Map()
+  const discoveries = []
+  for (const item of bin.items) {
+    if (!isSessionBinItem(item, sessionsRoot())) continue
+    const sid = String(item.name)
+    if (exclude.has(sid)) continue
+    const originalDir = join(String(item.location), String(item.name))
+    if (existsSync(originalDir)) continue
+    let title = titleCache.get(sid)
+    if (title === undefined) {
+      title = (await titleFromBinCache(bin.items, sid)) || sid
+      titleCache.set(sid, title)
+    }
+    discoveries.push({
+      sid,
+      title,
+      project: basename(String(item.location)),
+      path: originalDir,
+      key: binItemKey(item),
+      size: Number(item.size) || 0,
+      deleted: cleanBinDeletedText(item.deleted),
+      hasRestore: item.hasRestore === true,
+    })
+  }
+  try {
+    const collator = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' })
+    discoveries.sort((a, b) => collator.compare(a.title, b.title) || a.sid.localeCompare(b.sid))
+  } catch {
+    discoveries.sort((a, b) => a.title.localeCompare(b.title) || a.sid.localeCompare(b.sid))
+  }
+
+  return { binOk: true, items: bin.items, records: kept, discoveries, manualRestored, binRemoved }
+}
+
 /* ── 7 天到期 ─────────────────────────────────────────────────────────── */
 
 /**
@@ -1996,10 +2587,10 @@ async function restoreSession(ctx, sid) {
  *
  * @returns {Promise<{ settled: number, details: any[] }>}
  */
-async function sweepExpired() {
+async function sweepExpired(ctx) {
   const records = await listRecords()
   const now = Date.now()
-  const due = records.filter((record) => record.expiresAt > 0 && record.expiresAt <= now)
+  const due = records.filter((record) => record.restoreInProgress !== true && record.expiresAt > 0 && record.expiresAt <= now)
   if (due.length === 0) return { settled: 0, details: [] }
 
   const details = []
@@ -2009,6 +2600,9 @@ async function sweepExpired() {
     // 会话目录自己回来了（用户手动还原过），就没必要再保留记录，但也不该
     // 把记录扔进回收站去占地方 —— 直接归档到本地即可。
     if (existsSync(record.dir)) {
+      if (ctx) {
+        try { await reattachRestoredRecord(ctx, record) } catch { /* 归档仍然要做 */ }
+      }
       await archiveRecord(record)
       details.push({ sid: record.sid, action: 'kept', reason: '目录已经回到原位，记录转为本地归档' })
       settled += 1
@@ -2178,16 +2772,45 @@ function attachmentStoreRoot() {
  * @param {string} sid
  * @returns {string}
  */
+function projectionTitle(doc) {
+  const title = doc && doc.record && doc.record.rows && doc.record.rows.title && doc.record.rows.title.val
+  if (typeof title === 'string' && title.trim() !== '') return title.trim().slice(0, 120)
+  return null
+}
+
 async function sessionTitle(sid) {
   try {
     const raw = await fsp.readFile(join(dshHome(), 'storages', 'session_projcache', 'sessions', sid + '.json'), 'utf8')
-    const doc = JSON.parse(raw)
-    const title = doc && doc.record && doc.record.rows && doc.record.rows.title && doc.record.rows.title.val
-    if (typeof title === 'string' && title.trim() !== '') return title.trim().slice(0, 120)
+    const title = projectionTitle(JSON.parse(raw))
+    if (title !== null) return title
   } catch {
     // 没有索引就用 id
   }
   return sid
+}
+
+/**
+ * 从 Windows 回收站里的投影缓存 JSON 读取会话标题（记录已经过期时用）。
+ * Shell 的 item.physical 指向回收站里的真实文件；这里只读，不移动/改写它。
+ * @param {Array<Record<string, any>>} items
+ * @param {string} sid
+ * @returns {Promise<string | null>}
+ */
+async function titleFromBinCache(items, sid) {
+  if (!isSafeSessionId(sid)) return null
+  const target = join(dshHome(), 'storages', 'session_projcache', 'sessions', sid + '.json')
+  const match = matchBinItem(items, target, dirname(target))
+  if (match.status !== 'exact' && match.status !== 'name-only') return null
+  const physical = String((match.item && match.item.physical) || '')
+  if (physical === '') return null
+  try {
+    const stat = await fsp.stat(physical)
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return null
+    const raw = await fsp.readFile(physical, 'utf8')
+    return projectionTitle(JSON.parse(raw))
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -2609,6 +3232,8 @@ export function apply(ctx) {
     .then(() => fsp.mkdir(pendingDir(), { recursive: true }))
     // 界面起来之后异步补完上一次中断的删除；没有清单时只做一次 readdir。
     .then(() => recoverInterrupted(ctx, ctx?.logger))
+    // 再把上次中断的恢复回滚掉，保留删除记录，让用户可重试。
+    .then(() => recoverInterruptedRestores(ctx, ctx?.logger))
     .catch(() => {})
 
   const mount = (path, handler) => ctx.effect(() => ctx.webServer.register({
@@ -2657,8 +3282,11 @@ export function apply(ctx) {
   })
 
   mount('/list', async (req, res) => {
-    const swept = await withMutationLock(() => sweepExpired()).catch(() => ({ settled: 0, details: [] }))
-    const records = await listRecords()
+    // 启动收尾（崩溃的删除/恢复）完成后再读列表
+    await recoveryDone.catch(() => {})
+    const swept = await withMutationLock(() => sweepExpired(ctx)).catch(() => ({ settled: 0, details: [] }))
+    const sync = await withMutationLock(() => syncRecordsWithWindows(ctx)).catch(() => null)
+    const records = sync && Array.isArray(sync.records) ? sync.records : await listRecords()
     const now = Date.now()
     const entries = records
       .slice()
@@ -2670,11 +3298,25 @@ export function apply(ctx) {
         deletedAt: record.deletedAt,
         expiresAt: record.expiresAt,
         daysLeft: Math.max(0, Math.ceil((record.expiresAt - now) / 86400000)),
-        inBin: !existsSync(record.dir),
+        inBin: sync && sync.binOk === true ? true : !existsSync(record.dir),
         bytes: record.bytes,
         files: record.movedFiles.length,
       }))
-    sendJson(res, 200, { ok: true, entries, retentionDays: RETENTION_DAYS, swept: swept.settled })
+    sendJson(res, 200, {
+      ok: true,
+      entries,
+      retentionDays: RETENTION_DAYS,
+      swept: swept.settled,
+      binSessions: sync && Array.isArray(sync.discoveries) ? sync.discoveries : [],
+      binSync: sync
+        ? {
+          ok: sync.binOk === true,
+          error: sync.binOk === true ? null : String(sync.binError || '读不到 Windows 回收站'),
+          manualRestored: Array.isArray(sync.manualRestored) ? sync.manualRestored.length : 0,
+          binRemoved: Array.isArray(sync.binRemoved) ? sync.binRemoved.length : 0,
+        }
+        : { ok: false, error: '同步失败', manualRestored: 0, binRemoved: 0 },
+    })
   })
 
   mount('/analyze', async (req, res) => {
@@ -2694,6 +3336,21 @@ export function apply(ctx) {
     const body = await readJsonBody(req)
     if (body.confirm !== true) return sendJson(res, 400, { ok: false, error: '缺少确认标记' })
     const result = await withMutationLock(() => removeSession(ctx, String(body.sessionId || ''), String(body.title || '')))
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
+  // 从 Windows 回收站直接找回没有删除记录的 DSH 会话。
+  mount('/bin-restore', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    const result = await withMutationLock(() => restoreBinSession(ctx, String(body.sessionId || ''), body.key))
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
+  // 打开 Windows 系统回收站。
+  mount('/open-bin', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const result = await callBin('open-bin', {})
     sendJson(res, result.ok ? 200 : 400, result)
   })
 
@@ -2802,9 +3459,9 @@ export function apply(ctx) {
   })
 
   // 启动后先跑一次到期清理，之后每 30 分钟一次。
-  const first = setTimeout(() => { withMutationLock(() => sweepExpired()).catch(() => {}) }, 15000)
+  const first = setTimeout(() => { withMutationLock(() => sweepExpired(ctx)).catch(() => {}) }, 15000)
   if (first.unref) first.unref()
-  const timer = setInterval(() => { withMutationLock(() => sweepExpired()).catch(() => {}) }, SWEEP_INTERVAL_MS)
+  const timer = setInterval(() => { withMutationLock(() => sweepExpired(ctx)).catch(() => {}) }, SWEEP_INTERVAL_MS)
   if (timer.unref) timer.unref()
   ctx.effect(() => () => {
     clearTimeout(first)
@@ -2823,6 +3480,7 @@ export const internals = {
   disposeManifest,
   filterManifestPaths,
   recoverInterrupted,
+  recoverInterruptedRestores,
   rollbackRecycle,
   writeManifest,
   clearWorkspaceFlags,
@@ -2838,13 +3496,19 @@ export const internals = {
   findSessionDirs,
   isAllowedHost,
   forgetRecord,
+  listBinItems,
   listRecords,
   openAttachmentStore,
   probeHome,
   readRecord,
+  reattachRestoredRecord,
   releaseLiveSession,
   removeSession,
+  restoreBinSession,
   restoreSession,
+  syncRecordsWithWindows,
+  titleFromBinCache,
+  verifyDeletedTargets,
   sharedAttachmentIds,
   sweepExpired,
   volumeProblem,

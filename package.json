@@ -23,7 +23,7 @@
   ],
   "main": "index.js",
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check lib/bin.js && node --check lib/logtext.js && node --check lib/safety.js && node --check lib/scan-worker.js",
+    "check": "node --check index.js && node --check client.js && node --check lib/bin.js && node --check lib/logtext.js && node --check lib/safety.js && node --check lib/scan-worker.js && node --check lib/binlist.js",
     "test": "node --test"
   },
   "exports": {
