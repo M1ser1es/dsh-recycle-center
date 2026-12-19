@@ -858,7 +858,7 @@ window.__ModuleLoader__.load({
       const [cacheBusy, setCacheBusy] = React.useState(false)
       const [cacheNote, setCacheNote] = React.useState(null)
 
-      // 「彻底删除」按行独立上膛，6 秒内不再点就自动取消。
+      // 「删除记录」按行独立上膛，6 秒内不再点就自动取消。
       const [forgetArmed, setForgetArmed] = React.useState('')
 
       // 附件仓库盘点的结果摘要（详情在弹层里）
@@ -1073,7 +1073,7 @@ window.__ModuleLoader__.load({
             setNote({ tone: 'ok', text: payload.message || '删除记录已移进回收站。', reload: false })
             loadList()
           })
-          .catch((reason) => setNote({ tone: 'bad', text: '彻底删除失败：' + String(reason.message || reason), reload: false }))
+          .catch((reason) => setNote({ tone: 'bad', text: '删除记录失败：' + String(reason.message || reason), reload: false }))
           .finally(() => setBusy(''))
       }
 
@@ -1104,9 +1104,9 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'dsb-btn' + (forgetArmed === entry.sid ? ' danger' : ' dangeroutline'),
             disabled: busy !== '',
-            title: '把这条删除记录现在移进回收站：页面不再显示它，这个会话也就无法再从这里恢复',
+            title: '把这条删除记录移进回收站：页面不再显示它，会话文件仍在 Windows 回收站里，之后仍可从「Windows 回收站里的 DSH 会话」找回',
             onClick: () => forget(entry.sid),
-          }, forgetArmed === entry.sid ? '确认彻底删除' : '彻底删除')))
+          }, forgetArmed === entry.sid ? '确认删除记录' : '删除记录')))
 
       const listBlock = groupBy === 'none'
         ? h('div', { key: 'list', className: 'dsb-list' }, sorted.map(renderEntry))
