@@ -28,6 +28,7 @@
 import { existsSync, promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { Worker } from 'node:worker_threads'
 import { callBin } from './lib/bin.js'
 import { attachmentIdsOfEvents, normalizeAttachmentId, parseLogEvents, readLogFile } from './lib/logtext.js'
 import { isSafeSessionId, isInside } from './lib/safety.js'
@@ -697,6 +698,136 @@ async function attachmentArtifacts(sha) {
  */
 const attachmentScanCache = new Map()
 
+/* ── 后台日志扫描线程 ─────────────────────────────────────────────────── */
+
+let scanWorker = null
+let scanWorkerBroken = false
+let scanWorkerSeq = 0
+const scanWorkerPending = new Map()
+
+function rejectScanWorker(error) {
+  const reason = error instanceof Error ? error : new Error(String(error || '扫描线程不可用'))
+  for (const pending of scanWorkerPending.values()) pending.reject(reason)
+  scanWorkerPending.clear()
+}
+
+function failScanWorker(error) {
+  const worker = scanWorker
+  scanWorker = null
+  scanWorkerBroken = true
+  rejectScanWorker(error)
+  if (worker !== null) {
+    try {
+      const stopped = worker.terminate()
+      if (stopped && typeof stopped.catch === 'function') stopped.catch(() => {})
+    } catch {
+      // 已经退出
+    }
+  }
+}
+
+function acquireScanWorker() {
+  if (scanWorkerBroken) return null
+  if (scanWorker !== null) return scanWorker
+  try {
+    const worker = new Worker(new URL('./lib/scan-worker.js', import.meta.url))
+    worker.unref()
+    worker.on('message', (message) => {
+      const id = message && message.id
+      const pending = scanWorkerPending.get(id)
+      if (pending === undefined) return
+      scanWorkerPending.delete(id)
+      if (message && message.error) pending.reject(new Error(String(message.error)))
+      else pending.resolve(message && message.result)
+    })
+    worker.on('error', (error) => {
+      if (scanWorker === worker) failScanWorker(error)
+    })
+    worker.on('exit', (code) => {
+      if (scanWorker === worker) failScanWorker(new Error('扫描线程退出（code ' + code + '）'))
+    })
+    scanWorker = worker
+    return worker
+  } catch {
+    scanWorkerBroken = true
+    return null
+  }
+}
+
+/**
+ * 把一次日志扫描交给后台线程。worker 不可用或失败时抛错，由调用方降级到主线程。
+ * @param {string} path
+ * @returns {Promise<{ ok: boolean, ids?: string[], reason?: string }>}
+ */
+function requestWorkerScan(path) {
+  return new Promise((resolve, reject) => {
+    const worker = acquireScanWorker()
+    if (worker === null) {
+      reject(new Error('扫描线程不可用'))
+      return
+    }
+    const id = ++scanWorkerSeq
+    scanWorkerPending.set(id, { resolve, reject })
+    try {
+      worker.postMessage({ id, path })
+    } catch (error) {
+      scanWorkerPending.delete(id)
+      failScanWorker(error)
+      reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  })
+}
+
+/** 关闭扫描线程（插件卸载时调用）。 */
+function stopScanWorker() {
+  const worker = scanWorker
+  scanWorker = null
+  rejectScanWorker(new Error('扫描线程已关闭'))
+  if (worker !== null) {
+    try {
+      const stopped = worker.terminate()
+      if (stopped && typeof stopped.catch === 'function') stopped.catch(() => {})
+    } catch {
+      // 已经退出
+    }
+  }
+}
+
+/**
+ * 主线程直接扫描（worker 不可用或异常时的回退实现）。
+ * @param {string} logPath
+ * @returns {Promise<{ ok: boolean, ids: string[], reason?: string }>}
+ */
+async function scanLogFileDirect(logPath) {
+  const log = await readLogFile(logPath)
+  if (!log) return { ok: false, ids: [], reason: '会话日志读不出来（可能过大或无法解析）' }
+  if (!log.complete) return { ok: false, ids: [], reason: '会话日志有帧解压失败，读不完整' }
+  const scanned = attachmentIdsOfEvents(parseLogEvents(log.text))
+  if (scanned.truncated) {
+    return { ok: false, ids: [], reason: '会话日志里存在异常巨大的事件，无法完整扫描附件引用' }
+  }
+  return { ok: true, ids: [...scanned.ids] }
+}
+
+/**
+ * 优先交给后台线程扫描；失败或线程不可用时回退主线程。
+ * @param {string} logPath
+ * @returns {Promise<{ ok: boolean, ids: string[], reason?: string }>}
+ */
+async function scanLogFile(logPath) {
+  try {
+    const result = await requestWorkerScan(logPath)
+    if (result && typeof result === 'object' && typeof result.ok === 'boolean') {
+      return result.ok
+        ? { ok: true, ids: Array.isArray(result.ids) ? result.ids : [] }
+        : { ok: false, ids: [], reason: String(result.reason || '会话日志扫描失败') }
+    }
+  } catch {
+    // worker 不可用或崩溃：回退到主线程扫描
+  }
+  return scanLogFileDirect(logPath)
+}
+
 /**
  * 读一个会话的日志，列出它**结构化引用**的附件摘要。
  *
@@ -722,26 +853,13 @@ async function attachmentsOf(dir) {
     return cached.ok ? { ok: true, ids: cached.ids } : { ok: false, ids: [], reason: cached.reason }
   }
 
-  const log = await readLogFile(logPath)
-  if (!log) {
-    const reason = '会话日志读不出来（可能过大或无法解析）'
+  const scanned = await scanLogFile(logPath)
+  if (!scanned.ok) {
+    const reason = scanned.reason || '会话日志扫描失败'
     attachmentScanCache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, ids: [], ok: false, reason })
     return { ok: false, ids: [], reason }
   }
-  if (!log.complete) {
-    const reason = '会话日志有帧解压失败，读不完整'
-    attachmentScanCache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, ids: [], ok: false, reason })
-    return { ok: false, ids: [], reason }
-  }
-
-  const scanned = attachmentIdsOfEvents(parseLogEvents(log.text))
-  if (scanned.truncated) {
-    const reason = '会话日志里存在异常巨大的事件，无法完整扫描附件引用'
-    attachmentScanCache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, ids: [], ok: false, reason })
-    return { ok: false, ids: [], reason }
-  }
-
-  const ids = [...scanned.ids]
+  const ids = scanned.ids
   attachmentScanCache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, ids, ok: true })
   return { ok: true, ids }
 }
@@ -2481,6 +2599,8 @@ function sendJson(res, status, body) {
  * @param {any} ctx 宿主插件上下文
  */
 export function apply(ctx) {
+  // 插件卸载时关掉后台扫描线程，避免遗留线程。
+  ctx.effect(() => () => stopScanWorker(), 'dsh-recycle-center: scan worker')
   // 先把数据目录定下来，再创建状态目录——否则可能建到错误的 home 下。
   const ready = probeHome(ctx?.logger).catch(() => dshHome())
   recoveryDone = ready
@@ -2708,6 +2828,7 @@ export const internals = {
   clearWorkspaceFlags,
   readLockedSessionIds,
   restoreWorkspaceFlags,
+  stopScanWorker,
   toggleSessionLock,
   workspaceFlagsOf,
   writeLockedSessionIds,

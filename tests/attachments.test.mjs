@@ -4,7 +4,7 @@
  * 这里刻意不调用 removeSession —— 那会真的把文件送进 Windows 回收站，
  * 测试只验证判定结果，不碰真实文件。
  */
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,6 +15,9 @@ import { zstdCompressSync } from 'node:zlib'
 const home = mkdtempSync(join(tmpdir(), 'dsh-recyclebin-test-'))
 process.env.DSH_HOME = home
 const { internals } = await import('../index.js')
+
+// 扫描会在后台 worker 线程里跑；测试结束主动关掉，避免测试进程等待线程退出。
+after(() => { internals.stopScanWorker() })
 
 const digest = (seed) => seed.repeat(64).slice(0, 64)
 const imageBlock = (id) => ({ type: 'image', attachment: { attachmentId: 'sha256:' + id } })
