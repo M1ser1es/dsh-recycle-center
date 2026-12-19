@@ -109,6 +109,12 @@ window.__ModuleLoader__.load({
       '.dsb-verdict.ok{background:rgba(60,160,110,.14);color:var(--dsw-alias-label-primary)}',
       '.dsb-verdict.warn{background:rgba(200,150,40,.16);color:var(--dsw-alias-label-primary)}',
       '.dsb-verdict.bad{background:rgba(214,72,60,.14);color:var(--dsw-alias-state-error-primary)}',
+      '.dsb-plan{margin:10px 0 2px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;font-size:12.5px}',
+      '.dsb-plan-title{font-weight:600;color:var(--dsw-alias-label-secondary);margin:0 0 4px}',
+      '.dsb-plan-list{margin:0 0 10px;padding-left:18px;color:var(--dsw-alias-label-secondary)}',
+      '.dsb-plan-list:last-child{margin-bottom:0}',
+      '.dsb-plan-k{color:var(--dsw-alias-label-primary)}',
+      '.dsb-plan-sub{margin:4px 0 0;padding-left:18px;color:var(--dsw-alias-label-tertiary)}',
       '.dsb-rollback{margin:6px 0 0;padding-left:18px;font-size:12.5px;color:var(--dsw-alias-label-secondary)}',
       '.dsb-recovery-list{max-height:38vh;overflow:auto;margin:10px 0 0;padding-left:18px;font-size:12.5px;color:var(--dsw-alias-label-secondary)}',
       '.dsb-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}',
@@ -595,28 +601,47 @@ window.__ModuleLoader__.load({
           body.push(h('div', { key: 'dir', className: 'dsb-row' },
             h('span', { className: 'dsb-k' }, '目录'),
             h('span', { className: 'dsb-v' }, info.dir || '')))
-          body.push(h('div', { key: 'size', className: 'dsb-row' },
-            h('span', { className: 'dsb-k' }, '大小'),
-            h('span', { className: 'dsb-v' }, formatBytes(info.bytes))))
-          body.push(h('div', { key: 'cache', className: 'dsb-row' },
-            h('span', { className: 'dsb-k' }, '索引文件'),
-            h('span', { className: 'dsb-v' }, info.cacheExists ? '有，会一起移进回收站' : '没有（这个会话还没生成索引）')))
-          if (info.attachmentCount > 0) {
-            const kept = Array.isArray(info.keptShared) ? info.keptShared : []
-            const exclusive = info.attachmentCount - kept.length
-            const text = kept.length === 0
-              ? info.attachmentCount + ' 个，会一并移进回收站'
-              : exclusive + ' 个会移进回收站；' + kept.length + ' 个仍被其他对话引用，会保留'
-                + '（' + kept.map((row) => String(row.id).slice(0, 8)).join('、') + '）'
-            body.push(h('div', { key: 'att', className: 'dsb-row' },
-              h('span', { className: 'dsb-k' }, '附件'),
-              h('span', { className: 'dsb-v' }, text)))
-          }
           if (info.workspaceTitle) {
             body.push(h('div', { key: 'ws', className: 'dsb-row' },
               h('span', { className: 'dsb-k' }, '工作区'),
               h('span', { className: 'dsb-v' }, info.workspaceTitle)))
           }
+          const planKnown = info.attachmentPlanKnown !== false
+          const kept = Array.isArray(info.keptShared) ? info.keptShared : []
+          const exclusiveCount = Array.isArray(info.exclusiveIds) ? info.exclusiveIds.length : 0
+          const moveRows = [
+            h('li', { key: 'dir' },
+              h('span', { className: 'dsb-plan-k' }, '会话目录：'),
+              formatBytes(info.sessionBytes !== undefined ? info.sessionBytes : info.bytes)),
+            h('li', { key: 'cache' },
+              h('span', { className: 'dsb-plan-k' }, '索引文件：'),
+              info.cacheExists ? '有，' + formatBytes(info.cacheBytes || 0) : '没有（这个会话还没生成索引）'),
+            h('li', { key: 'att' },
+              h('span', { className: 'dsb-plan-k' }, '独占附件：'),
+              planKnown
+                ? (exclusiveCount > 0 ? exclusiveCount + ' 个，' + formatBytes(info.exclusiveBytes || 0) : '无')
+                : '无法确认（附件归属扫描未完成）'),
+          ]
+          const keepRows = [
+            h('li', { key: 'shared' },
+              h('span', { className: 'dsb-plan-k' }, '共享附件：'),
+              planKnown ? (kept.length > 0 ? kept.length + ' 个' : '无') : '无法确认（不会继续删除）'),
+            kept.length > 0
+              ? h('ul', { key: 'shared-list', className: 'dsb-plan-sub' },
+                  kept.map((row, index) => h('li', { key: String(index) },
+                    String(row.id).slice(0, 8) + '… 被 '
+                    + (Array.isArray(row.sessions) ? row.sessions.length : 0)
+                    + ' 个其他会话引用')))
+              : null,
+            h('li', { key: 'workspace-files' },
+              h('span', { className: 'dsb-plan-k' }, '工作区文件：'),
+              '本插件从不删除会话目录之外的文件'),
+          ]
+          body.push(h('div', { key: 'plan', className: 'dsb-plan' },
+            h('div', { key: 'move-title', className: 'dsb-plan-title' }, '将移进 Windows 回收站'),
+            h('ul', { key: 'move-list', className: 'dsb-plan-list' }, moveRows),
+            h('div', { key: 'keep-title', className: 'dsb-plan-title' }, '将保留'),
+            h('ul', { key: 'keep-list', className: 'dsb-plan-list' }, keepRows)))
           body.push(h('div', { key: 'verdict', className: 'dsb-verdict ' + (info.deletable ? 'ok' : 'bad') },
             (info.verdict && info.verdict.text) || ''))
           if (info.deletable && info.open) {

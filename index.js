@@ -1114,8 +1114,18 @@ async function analyze(ctx, sid) {
     ? []
     : [...shared.entries()].map(([id, sessions]) => ({ id, sessions, match: 'content-block' }))
 
-  // 要搬走的总量 = 会话目录 + 索引文件（附件在删除那一刻再逐项确认归属后加入）
-  const totalBytes = (probe.bytes || 0) + (cacheExists ? (await sizeOf(cache)) : 0)
+  const attachmentPlanKnown = attachments.ok && sharedFailed === null
+  const sessionBytes = Number(probe.bytes) || 0
+  const cacheBytes = cacheExists ? await sizeOf(cache) : 0
+  let exclusiveBytes = 0
+  if (attachmentPlanKnown && exclusiveIds.length > 0) {
+    for (const id of exclusiveIds) {
+      for (const artifact of await attachmentArtifacts(id)) exclusiveBytes += await sizeOf(artifact)
+    }
+  }
+
+  // 要搬走的总量（用于对话框展示；附件在删除那一刻再逐项确认归属后加入）
+  const totalBytes = sessionBytes + cacheBytes
 
   const attachmentText = attachments.ids.length === 0
     ? ''
@@ -1146,6 +1156,10 @@ async function analyze(ctx, sid) {
     cache,
     cacheExists,
     bytes: totalBytes,
+    sessionBytes,
+    cacheBytes,
+    exclusiveBytes,
+    attachmentPlanKnown,
     volume: probe.volume || '',
     capacityMB: probe.capacityMB || 0,
     running: live.active,
