@@ -140,8 +140,18 @@ window.__ModuleLoader__.load({
       '.dsb-viewbar{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:10px}',
       '.dsb-view-field{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--dsw-alias-label-tertiary)}',
       '.dsb-view-label{white-space:nowrap}',
-      '.dsb-select{height:28px;padding:0 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);color:inherit;font:inherit;font-size:12px}',
-      '.dsb-select:focus{outline:1px solid var(--dsw-alias-border-l1)}',
+      '.dsb-select-wrap{position:relative;display:inline-block}',
+      '.dsb-select-trigger{height:32px;min-width:112px;box-sizing:border-box;padding:0 10px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;display:inline-flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;transition:background .12s,border-color .12s}',
+      '.dsb-select-trigger:hover,.dsb-select-trigger[aria-expanded="true"]{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2)}',
+      '.dsb-select-trigger:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
+      '.dsb-select-chevron{width:6px;height:6px;flex:none;border-right:1.5px solid var(--dsw-alias-label-tertiary);border-bottom:1.5px solid var(--dsw-alias-label-tertiary);transform:translateY(-2px) rotate(45deg);transition:transform .12s}',
+      '.dsb-select-trigger[aria-expanded="true"] .dsb-select-chevron{transform:translateY(2px) rotate(225deg)}',
+      '.dsb-select-menu{position:absolute;z-index:80;top:calc(100% + 6px);left:0;min-width:100%;box-sizing:border-box;padding:4px;border-radius:12px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-overlay);box-shadow:0 10px 28px rgba(0,0,0,.28);display:flex;flex-direction:column;gap:2px}',
+      '.dsb-select-menu.align-right{left:auto;right:0}',
+      '.dsb-select-option{width:100%;box-sizing:border-box;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:1.4;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:16px;text-align:left;cursor:pointer;white-space:nowrap}',
+      '.dsb-select-option:hover,.dsb-select-option:focus-visible,.dsb-select-option.highlighted{background:var(--dsw-alias-bg-layer-2);outline:none}',
+      '.dsb-select-option[aria-selected="true"]{font-weight:600}',
+      '.dsb-select-check{color:var(--dsw-alias-brand-primary);font-size:12px;line-height:1;flex:none}',
       '.dsb-groups{display:flex;flex-direction:column;gap:16px;margin-top:12px}',
       '.dsb-group-head{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary);margin:0 0 6px;padding:0 2px 4px;border-bottom:1px solid var(--dsw-alias-border-l1)}',
       '.dsb-group .dsb-list{margin-top:0}',
@@ -839,6 +849,123 @@ window.__ModuleLoader__.load({
           footer.length > 0 ? h('div', { className: 'dsb-foot' }, footer) : null))
     }
 
+    /** 四角圆角的自定义下拉菜单：替代原生 select，外观和会话右键菜单一致，并保留键盘操作。 */
+    function SelectMenu({ label, value, options, onChange, align }) {
+      const [open, setOpen] = React.useState(false)
+      const [highlight, setHighlight] = React.useState(0)
+      const wrapRef = React.useRef(null)
+      const triggerRef = React.useRef(null)
+      const optionRefs = React.useRef([])
+      const selectedIndex = Math.max(0, options.findIndex((option) => option.value === value))
+      const selected = options[selectedIndex] || options[0]
+
+      const openMenu = (initial) => {
+        const next = typeof initial === 'number' ? initial : selectedIndex
+        setHighlight(next)
+        setOpen(true)
+      }
+
+      React.useEffect(() => {
+        if (!open) return undefined
+        const onDocDown = (event) => {
+          if (wrapRef.current && !wrapRef.current.contains(event.target)) setOpen(false)
+        }
+        const onDocKey = (event) => {
+          if (event.key === 'Escape') setOpen(false)
+        }
+        document.addEventListener('mousedown', onDocDown)
+        document.addEventListener('keydown', onDocKey)
+        return () => {
+          document.removeEventListener('mousedown', onDocDown)
+          document.removeEventListener('keydown', onDocKey)
+        }
+      }, [open])
+
+      React.useEffect(() => {
+        if (!open) return
+        const node = optionRefs.current[highlight]
+        if (node && typeof node.focus === 'function') node.focus()
+      }, [open, highlight])
+
+      const closeAndFocus = () => {
+        setOpen(false)
+        if (triggerRef.current) triggerRef.current.focus()
+      }
+
+      const onKeyDown = (event) => {
+        if (!open) {
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault()
+            openMenu()
+          }
+          return
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          closeAndFocus()
+          return
+        }
+        if (event.key === 'Tab') {
+          setOpen(false)
+          return
+        }
+        if (event.key === 'ArrowDown') {
+          event.preventDefault()
+          setHighlight((index) => (index + 1) % options.length)
+          return
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault()
+          setHighlight((index) => (index - 1 + options.length) % options.length)
+          return
+        }
+        if (event.key === 'Home') {
+          event.preventDefault()
+          setHighlight(0)
+          return
+        }
+        if (event.key === 'End') {
+          event.preventDefault()
+          setHighlight(options.length - 1)
+        }
+      }
+
+      return h('div', { className: 'dsb-select-wrap', ref: wrapRef, onKeyDown },
+        h('button', {
+          type: 'button',
+          ref: triggerRef,
+          className: 'dsb-select-trigger',
+          'aria-haspopup': 'listbox',
+          'aria-expanded': open,
+          'aria-label': label,
+          onClick: () => {
+            if (open) setOpen(false)
+            else openMenu()
+          },
+        },
+          h('span', { className: 'dsb-select-value' }, selected ? selected.label : ''),
+          h('span', { className: 'dsb-select-chevron', 'aria-hidden': 'true' })),
+        open
+          ? h('div', { className: 'dsb-select-menu' + (align === 'right' ? ' align-right' : ''), role: 'listbox', 'aria-label': label },
+              options.map((option, index) => h('button', {
+                key: option.value,
+                type: 'button',
+                ref: (node) => { optionRefs.current[index] = node },
+                role: 'option',
+                'aria-selected': option.value === value,
+                className: 'dsb-select-option' + (index === highlight ? ' highlighted' : ''),
+                onClick: () => {
+                  onChange(option.value)
+                  setOpen(false)
+                  if (triggerRef.current) triggerRef.current.focus()
+                },
+              },
+                h('span', null, option.label),
+                option.value === value ? h('span', { className: 'dsb-select-check', 'aria-hidden': 'true' }, '✓') : null)))
+          : null)
+    }
+
     /* ── 侧边栏那一页：已删除的会话 + 图片缓存 + 附件仓库 ─────────── */
 
     function BinPage({ attachmentsStore, recoveryStore }) {
@@ -1190,17 +1317,18 @@ window.__ModuleLoader__.load({
           : null,
         entries !== null && entries.length > 0
           ? h('div', { className: 'dsb-viewbar' },
-              h('label', { className: 'dsb-view-field' },
+              h('div', { className: 'dsb-view-field' },
                 h('span', { className: 'dsb-view-label' }, '排序方式'),
-                h('select', {
-                  className: 'dsb-select',
+                h(SelectMenu, {
+                  label: '排序方式',
                   value: sortKey,
-                  'aria-label': '排序方式',
-                  onChange: (event) => setSortKey(event.target.value),
-                },
-                  h('option', { value: 'name' }, '名称'),
-                  h('option', { value: 'deletedAt' }, '删除日期'),
-                  h('option', { value: 'size' }, '大小'))),
+                  options: [
+                    { value: 'name', label: '名称' },
+                    { value: 'deletedAt', label: '删除日期' },
+                    { value: 'size', label: '大小' },
+                  ],
+                  onChange: setSortKey,
+                })),
               h('button', {
                 type: 'button',
                 className: 'dsb-btn small',
@@ -1208,18 +1336,20 @@ window.__ModuleLoader__.load({
                 'aria-label': sortDir === 'asc' ? '递增，点击切换为递减' : '递减，点击切换为递增',
                 onClick: () => setSortDir(sortDir === 'asc' ? 'desc' : 'asc'),
               }, sortDir === 'asc' ? '递增 ↑' : '递减 ↓'),
-              h('label', { className: 'dsb-view-field' },
+              h('div', { className: 'dsb-view-field' },
                 h('span', { className: 'dsb-view-label' }, '分组依据'),
-                h('select', {
-                  className: 'dsb-select',
+                h(SelectMenu, {
+                  label: '分组依据',
                   value: groupBy,
-                  'aria-label': '分组依据',
-                  onChange: (event) => setGroupBy(event.target.value),
-                },
-                  h('option', { value: 'none' }, '（无）'),
-                  h('option', { value: 'name' }, '名称'),
-                  h('option', { value: 'deletedAt' }, '删除日期'),
-                  h('option', { value: 'size' }, '大小'))))
+                  options: [
+                    { value: 'none', label: '（无）' },
+                    { value: 'name', label: '名称' },
+                    { value: 'deletedAt', label: '删除日期' },
+                    { value: 'size', label: '大小' },
+                  ],
+                  onChange: setGroupBy,
+                  align: 'right',
+                })))
           : null,
         listError !== null ? h('div', { className: 'dsb-verdict bad', style: { marginTop: 10 } }, listError) : null,
         note !== null ? h('div', { className: 'dsb-verdict ' + note.tone, style: { marginTop: 10 } },
