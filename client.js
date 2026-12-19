@@ -852,6 +852,7 @@ window.__ModuleLoader__.load({
       const [groupBy, setGroupBy] = React.useState('none')
       const [discovered, setDiscovered] = React.useState([])
       const searchRef = React.useRef(null)
+      const watchVersionRef = React.useRef(null)
 
       const [cache, setCache] = React.useState(null)
       const [cacheError, setCacheError] = React.useState(null)
@@ -871,6 +872,9 @@ window.__ModuleLoader__.load({
           .then((payload) => {
             setEntries(payload.entries || [])
             setDiscovered(Array.isArray(payload.binSessions) ? payload.binSessions : [])
+            if (typeof payload.watchVersion === 'number' && Number.isFinite(payload.watchVersion)) {
+              watchVersionRef.current = payload.watchVersion
+            }
             setListError(null)
           })
           .catch((reason) => {
@@ -925,7 +929,6 @@ window.__ModuleLoader__.load({
       // 版本变化才重新拉 /list；页面隐藏时浏览器仍会节流定时器，但不需要手动刷新。
       React.useEffect(() => {
         let alive = true
-        let version = null
         let polling = false
         const tick = () => {
           if (!alive || polling) return
@@ -934,12 +937,12 @@ window.__ModuleLoader__.load({
             .then((payload) => {
               if (!alive) return
               const next = Number(payload.version) || 0
-              if (version === null) {
-                version = next
+              if (watchVersionRef.current === null) {
+                watchVersionRef.current = next
                 return
               }
-              if (next !== version) {
-                version = next
+              if (next !== watchVersionRef.current) {
+                watchVersionRef.current = next
                 loadList(false)
               }
             })

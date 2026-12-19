@@ -34,6 +34,18 @@ import { binItemKey, isSessionBinItem, matchBinItem, restoreBlockReason } from '
 import { attachmentIdsOfEvents, normalizeAttachmentId, parseLogEvents, readLogFile } from './lib/logtext.js'
 import { isSafeSessionId, isInside } from './lib/safety.js'
 
+// 测试时可以换成假回收站；正常运行时就是 Windows PowerShell 的真实调用。
+let binGateway = callBin
+
+function binCall(op, payload, options) {
+  return binGateway(op, payload, options)
+}
+
+/** 离线测试接口：传入假的调用函数；传 null 恢复真实 Windows 回收站调用。 */
+function setBinGatewayForTests(gateway) {
+  binGateway = typeof gateway === 'function' ? gateway : callBin
+}
+
 export const name = 'dsh-recycle-center'
 
 /** 只要 Web 服务器；其余服务用 ctx.get 取，取不到就明确拒绝而不是猜。 */
@@ -308,7 +320,7 @@ function managedRoots() {
  * @returns {Promise<{ ok: boolean, items: Array<Record<string, any>>, code?: string, error?: string }>}
  */
 async function listBinItems(roots = managedRoots()) {
-  const result = await callBin('bin-list', { roots })
+  const result = await binCall('bin-list', { roots })
   if (!result || result.ok !== true) {
     return {
       ok: false,
@@ -1290,7 +1302,7 @@ async function analyze(ctx, sid) {
 
   const dir = dirs[0]
   const live = await liveness(ctx, sid)
-  const probe = await callBin('probe', { path: dir })
+  const probe = await binCall('probe', { path: dir })
   const volumeIssue = probe.ok ? volumeProblem(probe) : null
   const ws = workspaceOf(ctx, sid)
   const flags = workspaceFlagsOf(ctx, sid)
@@ -1428,7 +1440,7 @@ async function rollbackRecycle(rows) {
     const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
     let result = null
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      result = await callBin('restore', { name: basename(path), location: parent })
+      result = await binCall('restore', { name: basename(path), location: parent })
       if (result && result.ok === true && existsSync(path)) break
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
@@ -1616,7 +1628,7 @@ async function recoverInterrupted(ctx, logger) {
     const paths = filterManifestPaths(manifest.paths, roots)
     const remaining = paths.filter((path) => existsSync(path))
     if (remaining.length > 0) {
-      await callBin('recycle', { paths: remaining })
+      await binCall('recycle', { paths: remaining })
     }
 
     // 自动补搬之后仍有残留 → 不再静默重试，交给界面的处理弹窗让用户手动搬
@@ -1779,7 +1791,7 @@ async function removeSession(ctx, sid, title) {
   // 等这次落盘稳定下来再动手，避免搬完之后又被写回。
   const settled = wasLive ? await waitForFileSettle(info.cacheExists ? info.cache : null) : true
 
-  const moved = await callBin('recycle', { paths: targets })
+  const moved = await binCall('recycle', { paths: targets })
   const rows = moved && Array.isArray(moved.results) ? moved.results : []
   const byPath = new Map(rows.map((row) => [row.path, row]))
   const failed = targets.filter((path) => !(byPath.get(path) && byPath.get(path).ok))
@@ -1963,7 +1975,7 @@ async function recycleResurrected(paths) {
     await new Promise((resolve) => setTimeout(resolve, 400))
     const back = paths.filter((path) => existsSync(path))
     if (back.length === 0) break
-    const result = await callBin('recycle', { paths: back })
+    const result = await binCall('recycle', { paths: back })
     const rows = result && Array.isArray(result.results) ? result.results : []
     for (const row of rows) {
       if (row && row.ok === true) extra.push(row.path)
@@ -2096,7 +2108,7 @@ async function restoreSession(ctx, sid) {
     // （比如 C:\Users\Name~1\…），直接拿 dirname 去比会对不上，
     // 所以先把父目录解析成长路径再作为匹配依据。
     const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
-    const result = await callBin('restore', { name: basename(path), location: parent })
+    const result = await binCall('restore', { name: basename(path), location: parent })
     if (result.ok && existsSync(path)) restored.push(path)
     else failures.push({ path, code: result.code || 'RESTORE_FAILED', error: result.error })
   }
@@ -2104,7 +2116,7 @@ async function restoreSession(ctx, sid) {
   if (failures.length > 0) {
     // 事务回滚：把已经取回的文件重新送回回收站，让记录保持可重试的“已删除”状态。
     if (restored.length > 0) {
-      await callBin('recycle', { paths: restored })
+      await binCall('recycle', { paths: restored })
     }
     // 只看这次恢复过程中确实搬出来的文件；预检之后才出现的占用不是我们搬的，不能记成回滚失败。
     const remaining = restored.filter((path) => existsSync(path))
@@ -2175,7 +2187,7 @@ async function restoreSession(ctx, sid) {
   // 恢复成功后不再往 restored/ 里留一份归档：这条记录也移进回收站，
   // 插件的状态目录里就什么都不剩。万一移不动（被占用等），退回本地归档，
   // 至少不会让一条已经恢复的记录重新出现在「可恢复」列表里。
-  const wiped = await callBin('recycle', { paths: [recordPath(sid)] })
+  const wiped = await binCall('recycle', { paths: [recordPath(sid)] })
   const wipedRow = wiped && Array.isArray(wiped.results) ? wiped.results[0] : null
   const recordCleared = Boolean(wipedRow && wipedRow.ok === true)
   if (!recordCleared) await archiveRecord(record)
@@ -2222,7 +2234,7 @@ async function recoverInterruptedRestores(ctx, logger) {
       .filter((path) => typeof path === 'string' && allowed.some((root) => isInside(root, path)))
     const existing = candidates.filter((path) => existsSync(path))
     if (existing.length > 0) {
-      await callBin('recycle', { paths: existing })
+      await binCall('recycle', { paths: existing })
     }
     const still = candidates.filter((path) => existsSync(path))
     if (still.length > 0) {
@@ -2324,7 +2336,7 @@ async function restoreBinSession(ctx, sid, key) {
   const restored = []
   const warnings = []
 
-  const restoredDir = await callBin('restore', {
+  const restoredDir = await binCall('restore', {
     physical: String(item.physical || ''),
     name: String(item.name || ''),
     location: String(item.location || ''),
@@ -2343,7 +2355,7 @@ async function restoreBinSession(ctx, sid, key) {
   if (!existsSync(cachePath)) {
     const match = matchBinItem(bin.items, cachePath, dirname(cachePath))
     if (restoreBlockReason(match) === null) {
-      const result = await callBin('restore', { name: basename(cachePath), location: dirname(cachePath) })
+      const result = await binCall('restore', { name: basename(cachePath), location: dirname(cachePath) })
       if (result && result.ok === true && existsSync(cachePath)) restored.push(cachePath)
       else warnings.push('索引文件没能还原：' + String((result && (result.reason || result.error || result.code)) || '未知原因'))
     }
@@ -2363,7 +2375,7 @@ async function restoreBinSession(ctx, sid, key) {
         }
         const match = matchBinItem(bin.items, target, dirname(target))
         if (restoreBlockReason(match) !== null) continue
-        const result = await callBin('restore', { name: basename(target), location: dirname(target) })
+        const result = await binCall('restore', { name: basename(target), location: dirname(target) })
         if (result && result.ok === true && existsSync(target)) {
           restored.push(target)
           foundAny = true
@@ -2497,7 +2509,7 @@ async function adoptManuallyRestoredRecord(ctx, record, binItems) {
       missingFiles.push(basename(path))
       continue
     }
-    const result = await callBin('restore', { name: basename(path), location: parent })
+    const result = await binCall('restore', { name: basename(path), location: parent })
     if (result && result.ok === true && existsSync(path)) restoredMissing += 1
     else missingFiles.push(basename(path))
   }
@@ -2650,11 +2662,11 @@ function rememberBinSync(result, notify) {
   }
   const signature = binSyncSignature(result)
   const changed = binSyncSnapshot === null || binSyncSnapshot.signature !== signature
+  if (notify && changed) binWatchVersion += 1
   // /list 不需要这份完整的回收站条目列表（里面可能带很多附件），只保留页面用到的字段。
   const cachedResult = { ...result }
   delete cachedResult.items
-  binSyncSnapshot = { result: cachedResult, signature }
-  if (notify && changed) binWatchVersion += 1
+  binSyncSnapshot = { result: cachedResult, signature, version: binWatchVersion }
 }
 
 /**
@@ -2671,7 +2683,7 @@ function rememberBinSync(result, notify) {
 async function startBinWatch(ctx, logger) {
   let result
   try {
-    result = await callBin('bin-watch-dirs', { roots: managedRoots() })
+    result = await binCall('bin-watch-dirs', { roots: managedRoots() })
   } catch {
     result = null
   }
@@ -2776,7 +2788,7 @@ async function sweepExpired(ctx) {
       continue
     }
 
-    const result = await callBin('recycle', { paths: [recordPath(record.sid)] })
+    const result = await binCall('recycle', { paths: [recordPath(record.sid)] })
     const row = result && Array.isArray(result.results) ? result.results[0] : null
     if (row && row.ok) {
       settled += 1
@@ -2816,7 +2828,7 @@ async function forgetRecord(sid) {
   const record = await readRecord(sid)
   if (!record) return { ok: false, code: 'NOT_TRACKED', error: '没有这条删除记录（可能已经恢复或已过期）' }
 
-  const result = await callBin('recycle', { paths: [recordPath(sid)] })
+  const result = await binCall('recycle', { paths: [recordPath(sid)] })
   const row = result && Array.isArray(result.results) ? result.results[0] : null
   if (!row || row.ok !== true) {
     return {
@@ -2894,7 +2906,7 @@ async function clearCache() {
   if (!existsSync(root)) return { ok: true, moved: 0, bytes: 0, message: '没有缓存需要清理' }
 
   const stats = await cacheStats()
-  const probe = await callBin('probe', { path: root })
+  const probe = await binCall('probe', { path: root })
   if (!probe.ok) {
     return { ok: false, code: 'PROBE_FAILED', error: '读不到回收站信息，已取消：' + String(probe.error || probe.code || '未知原因') }
   }
@@ -2912,7 +2924,7 @@ async function clearCache() {
     return { ok: false, code: 'TOO_BIG', error: '缓存共 ' + mb(probe.bytes) + '，超过回收站容量 ' + probe.capacityMB + ' MB，已取消。' }
   }
 
-  const result = await callBin('recycle', { paths: [root] })
+  const result = await binCall('recycle', { paths: [root] })
   const row = result && Array.isArray(result.results) ? result.results[0] : null
   if (!row || row.ok !== true) {
     return {
@@ -3226,7 +3238,7 @@ async function clearOrphans() {
 
   if (targets.length === 0) return { ok: true, moved: 0, bytes: 0, message: '没有需要清理的孤儿附件' }
 
-  const result = await callBin('recycle', { paths: targets })
+  const result = await binCall('recycle', { paths: targets })
   const rows = result && Array.isArray(result.results) ? result.results : []
   const moved = rows.filter((row) => row && row.ok === true).length
   const failed = rows.filter((row) => row && row.ok !== true)
@@ -3250,7 +3262,7 @@ async function clearOrphans() {
 async function openAttachmentStore() {
   const dir = attachmentStoreRoot()
   if (!existsSync(dir)) return { ok: false, code: 'NOT_FOUND', error: '附件仓库目录不存在：' + dir }
-  const result = await callBin('open', { path: dir }, { timeoutMs: 20000 })
+  const result = await binCall('open', { path: dir }, { timeoutMs: 20000 })
   if (result && result.ok === true) return { ok: true, path: dir }
   return {
     ok: false,
@@ -3497,14 +3509,19 @@ export function apply(ctx) {
     }
     const swept = await withMutationLock(() => sweepExpired(ctx)).catch(() => ({ settled: 0, details: [] }))
     let sync = null
+    let responseWatchVersion = binWatchVersion
     // 监听器刚同步过的结果可以直接复用；首次打开、手动刷新、刚做完操作或
     // 有记录到期时仍然完整核对。
     if (!fresh && swept.settled === 0 && binSyncSnapshot
       && binSyncSnapshot.result && binSyncSnapshot.result.binOk === true) {
       sync = binSyncSnapshot.result
+      responseWatchVersion = binSyncSnapshot.version ?? binWatchVersion
     } else {
       sync = await withMutationLock(() => syncRecordsWithWindows(ctx)).catch(() => null)
-      if (sync) rememberBinSync(sync, false)
+      if (sync) {
+        rememberBinSync(sync, false)
+        if (binSyncSnapshot) responseWatchVersion = binSyncSnapshot.version ?? binWatchVersion
+      }
     }
     const records = sync && Array.isArray(sync.records) ? sync.records : await listRecords()
     const now = Date.now()
@@ -3524,6 +3541,9 @@ export function apply(ctx) {
       }))
     sendJson(res, 200, {
       ok: true,
+      // 这份列表对应哪个监听版本。页面用它初始化轮询基准，避免
+      // “列表是旧的、版本号是新的”而漏掉一次自动刷新。
+      watchVersion: responseWatchVersion,
       entries,
       retentionDays: RETENTION_DAYS,
       swept: swept.settled,
@@ -3570,7 +3590,7 @@ export function apply(ctx) {
   // 打开 Windows 系统回收站。
   mount('/open-bin', async (req, res) => {
     if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
-    const result = await callBin('open-bin', {})
+    const result = await binCall('open-bin', {})
     sendJson(res, result.ok ? 200 : 400, result)
   })
 
@@ -3731,6 +3751,7 @@ export const internals = {
   verifyDeletedTargets,
   rememberBinRelevantNames,
   rememberBinSync,
+  setBinGatewayForTests,
   getBinSyncDebug: () => ({
     version: binWatchVersion,
     snapshot: binSyncSnapshot,

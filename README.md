@@ -310,12 +310,15 @@ dsh plugin add ./dsh-recycle-center
 提交前至少跑一遍：
 
 ```bash
-npm run check    # 五个文件的语法检查
-npm test         # 单元测试（附件归属判定、路径安全、记录读写）
+npm run check    # 语法检查
+npm test         # 单元测试与“假回收站”测试，不碰真实 Windows 回收站
+
+# 可选：Windows 真机集成测试（只操作临时文件，并会把它们还原回临时目录）
+npm run test:integration
 ```
 
-测试不需要 DSH 环境：它在临时目录里造会话和附件，跑完自己消失。
-外层的 `tests/` 不会被发布到 npm（`files` 白名单里没有它）。
+测试不需要 DSH 环境：它在临时目录里造会话和附件，不碰真实会话。
+外层的 `tests/` 和 `scripts/` 不会被发布到 npm（`files` 白名单里没有它们）。
 
 再实际删一个不重要的会话，确认能恢复。
 

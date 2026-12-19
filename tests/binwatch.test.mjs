@@ -40,6 +40,7 @@ test('同步快照只在页面相关结果变化时通知刷新，并且不保�
   internals.rememberBinSync(base, true)
   let state = internals.getBinSyncDebug()
   assert.equal(state.version, before + 1)
+  assert.equal(state.snapshot.version, state.version)
   assert.equal('items' in state.snapshot.result, false)
 
   // 相同结果再次同步：不增加版本号。
@@ -54,6 +55,7 @@ test('同步快照只在页面相关结果变化时通知刷新，并且不保�
   internals.rememberBinSync(result({ records: [record] }), true)
   state = internals.getBinSyncDebug()
   assert.equal(state.version, before + 2)
+  assert.equal(state.snapshot.version, state.version)
   assert.equal(state.snapshot.result.records.length, 1)
 
   // 发现项标题变化也要通知刷新。
