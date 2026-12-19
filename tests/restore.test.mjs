@@ -150,6 +150,7 @@ test('恢复中的记录会被拒绝再次恢复，并可由启动收尾清除�
   const refused = await internals.restoreSession(ctx, sid)
   assert.equal(refused.ok, false)
   assert.equal(refused.code, 'RESTORE_IN_PROGRESS')
+  assert.equal((await internals.readRecord(sid)).restoreInProgress, true)
 
   const recovered = await internals.recoverInterruptedRestores(null)
   assert.equal(recovered.count, 1)

@@ -43,6 +43,8 @@ const ROUTE = '/dsh-recycle-center'
 const RETENTION_DAYS = 7
 const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
 const SWEEP_INTERVAL_MS = 30 * 60 * 1000
+// 首次启动监听延后一点，避开 DSH 启动高峰；平时监听变化就立即同步。
+const BIN_WATCH_DELAY_MS = 3000
 const MAX_BODY_BYTES = 64 * 1024
 
 // 跨进程锁：等待上限 + 陈旧锁判定阈值。
@@ -3307,14 +3309,24 @@ export function apply(ctx) {
 
   // 实时监听当前用户的 Windows 回收站目录：系统里删掉会话文件后，
   // 记录会在后台被清理，界面通过 /watch 轮询到版本变化后自动刷新。
+  // 启动延后 3 秒，不和 DSH 自身启动抢资源。
   let stopBinWatch = () => {}
   let binWatchDisposed = false
-  void startBinWatch(ctx, ctx?.logger).then((stop) => {
-    if (binWatchDisposed) stop()
-    else stopBinWatch = stop
-  }).catch(() => {})
+  let binWatchStartTimer = setTimeout(() => {
+    binWatchStartTimer = null
+    if (binWatchDisposed) return
+    void startBinWatch(ctx, ctx?.logger).then((stop) => {
+      if (binWatchDisposed) stop()
+      else stopBinWatch = stop
+    }).catch(() => {})
+  }, BIN_WATCH_DELAY_MS)
+  if (binWatchStartTimer.unref) binWatchStartTimer.unref()
   ctx.effect(() => () => {
     binWatchDisposed = true
+    if (binWatchStartTimer !== null) {
+      clearTimeout(binWatchStartTimer)
+      binWatchStartTimer = null
+    }
     stopBinWatch()
   }, 'dsh-recycle-center: bin watch')
 
