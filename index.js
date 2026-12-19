@@ -271,6 +271,56 @@ function filterManifestPaths(paths, roots) {
   return kept
 }
 
+/* ── 会话锁（禁止删除） ─────────────────────────────────────────────── */
+
+/** 会话锁名单文件：插件自己的小型持久化状态，不包含对话内容。 */
+function locksFile() {
+  return join(stateRoot(), 'locks.json')
+}
+
+/**
+ * 读取被锁定的会话 id；文件不存在或损坏时按“没有锁”处理。
+ * @returns {Promise<string[]>}
+ */
+async function readLockedSessionIds() {
+  try {
+    const raw = JSON.parse(await fsp.readFile(locksFile(), 'utf8'))
+    const ids = raw && Array.isArray(raw.lockedSessionIds) ? raw.lockedSessionIds : []
+    return [...new Set(ids.filter((id) => isSafeSessionId(id)))]
+  } catch {
+    return []
+  }
+}
+
+/**
+ * 原子地写入会话锁名单（先写临时文件再 rename）。
+ * @param {unknown} ids
+ * @returns {Promise<string[]>}
+ */
+async function writeLockedSessionIds(ids) {
+  const locked = [...new Set((Array.isArray(ids) ? ids : []).filter((id) => isSafeSessionId(id)))]
+  await fsp.mkdir(stateRoot(), { recursive: true })
+  const target = locksFile()
+  const tmp = target + '.tmp-' + process.pid
+  await fsp.writeFile(tmp, JSON.stringify({ version: 1, lockedSessionIds: locked, updatedAt: Date.now() }, null, 2) + '\n', 'utf8')
+  await fsp.rename(tmp, target)
+  return locked
+}
+
+/**
+ * 切换一个会话的锁定状态；调用方负责串行化（withMutationLock）。
+ * @param {string} sid
+ * @returns {Promise<Record<string, any>>}
+ */
+async function toggleSessionLock(sid) {
+  if (!isSafeSessionId(sid)) return { ok: false, code: 'BAD_ID', error: '会话 id 不合法' }
+  const current = await readLockedSessionIds()
+  const locked = current.includes(sid)
+  const next = locked ? current.filter((id) => id !== sid) : [...current, sid]
+  const lockedSessionIds = await writeLockedSessionIds(next)
+  return { ok: true, sessionId: sid, locked: !locked, lockedSessionIds }
+}
+
 /**
  * 把旧名字的数据目录移过来：`<DSH_HOME>/session-bin` → `<DSH_HOME>/recyclebin`。
  *
@@ -1044,6 +1094,7 @@ async function analyze(ctx, sid) {
   const volumeIssue = probe.ok ? volumeProblem(probe) : null
   const ws = workspaceOf(ctx, sid)
   const flags = workspaceFlagsOf(ctx, sid)
+  const locked = (await readLockedSessionIds()).includes(sid)
   const cache = projCacheFile(sid)
   const cacheExists = existsSync(cache)
   const attachments = await attachmentsOf(dir)
@@ -1074,6 +1125,7 @@ async function analyze(ctx, sid) {
 
   let verdict = { tone: 'ok', text: '可以删除：会话目录、索引文件' + attachmentText + '会一起移进 Windows 回收站，7 天内能恢复。' }
   if (live.active) verdict = { tone: 'bad', text: '这个会话正在执行任务（' + live.work.join('、') + '），不能删除。等它停下来再试。' }
+  else if (locked) verdict = { tone: 'bad', text: '这个会话已锁定（禁止删除）。要删除它，请先在会话「⋯」菜单里点「解除锁定会话」。' }
   else if (!attachments.ok) verdict = { tone: 'bad', text: '读不全会话日志（' + (attachments.reason || '未知原因') + '），无法确认它引用了哪些附件，已拒绝。' }
   else if (sharedFailed !== null) verdict = { tone: 'bad', text: sharedFailed + '，为避免误删别人的附件已拒绝。' }
   else if (!probe.ok) verdict = { tone: 'bad', text: '读不到回收站信息，无法确认能安全放入：' + (probe.error || probe.code || '未知原因') }
@@ -1106,6 +1158,7 @@ async function analyze(ctx, sid) {
     beforeSid: at >= 0 && at + 1 < ids.length ? ids[at + 1] : null,
     wasArchived: flags.archived,
     wasPinned: flags.pinned,
+    locked,
     attachmentCount: attachments.ids.length,
     attachmentIds: attachments.ids,
     exclusiveIds,
@@ -2457,6 +2510,18 @@ export function apply(ctx) {
     })
   })
 
+  // 会话锁名单：锁定后本插件拒绝删除这个会话（其他插件/手动操作不受影响）。
+  mount('/locks', async (req, res) => {
+    sendJson(res, 200, { ok: true, lockedSessionIds: await readLockedSessionIds() })
+  })
+
+  mount('/lock', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const body = await readJsonBody(req)
+    const result = await withMutationLock(() => toggleSessionLock(String(body.sessionId || '')))
+    sendJson(res, result.ok ? 200 : 400, result)
+  })
+
   mount('/list', async (req, res) => {
     const swept = await withMutationLock(() => sweepExpired()).catch(() => ({ settled: 0, details: [] }))
     const records = await listRecords()
@@ -2627,8 +2692,11 @@ export const internals = {
   rollbackRecycle,
   writeManifest,
   clearWorkspaceFlags,
+  readLockedSessionIds,
   restoreWorkspaceFlags,
+  toggleSessionLock,
   workspaceFlagsOf,
+  writeLockedSessionIds,
   clearCache,
   clearOrphans,
   dshHome,

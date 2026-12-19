@@ -172,17 +172,22 @@ window.__ModuleLoader__.load({
     ].join('\n')
 
     /**
-     * 右下角黄色提示：上次删除被中断，启动时已补完。
-     * 6 秒后自动消失；不依赖宿主的 toast 接口，各版本行为一致。
+     * 右下角黄色提示，6 秒后自动消失；不依赖宿主的 toast 接口。
+     * @param {string} text
      */
-    function showRecoveryToast() {
+    function showToast(text) {
       if (typeof document === 'undefined') return
       const el = document.createElement('div')
       el.className = 'dsb-toast'
       el.setAttribute('role', 'status')
-      el.textContent = '上次删除会话时进程被意外中断，已重新完成删除'
+      el.textContent = String(text)
       document.body.appendChild(el)
       setTimeout(() => { el.remove() }, 6000)
+    }
+
+    /** 上次删除被中断，启动时已补完。 */
+    function showRecoveryToast() {
+      showToast('上次删除会话时进程被意外中断，已重新完成删除')
     }
 
     function ensureStyle() {
@@ -416,6 +421,46 @@ window.__ModuleLoader__.load({
       const dangerStyle = { color: 'var(--dsw-alias-state-error-primary)' }
       const label = h('span', { style: dangerStyle }, '删除会话')
       const icon = h('span', { style: { ...dangerStyle, display: 'inline-flex' }, 'aria-hidden': 'true' }, trashGlyph(14))
+
+      if (MenuItemButton) {
+        return h(MenuItemButton, { icon, onSelect }, label)
+      }
+      return h('button', { type: 'button', className: 'dsb-menu', onClick: onSelect }, icon, label)
+    }
+
+    /** 会话菜单里「锁定 / 解除锁定」那一行的图标。 */
+    const lockGlyph = (size) => h('svg', {
+      width: size, height: size, viewBox: '0 0 16 16', fill: 'none',
+      stroke: 'currentColor', strokeWidth: 1.3, 'aria-hidden': 'true',
+    }, [
+      h('rect', { key: 'body', x: 3.2, y: 7.2, width: 9.6, height: 6.6, rx: 1.5 }),
+      h('path', { key: 'shackle', d: 'M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2' }),
+    ])
+
+    /**
+     * 会话「⋯」菜单里的「锁定会话 / 解除锁定会话」。
+     * 锁定后，本插件会拒绝删除这个会话；其他工具和手动操作不受影响。
+     */
+    function LockSessionMenuItem({ sessionId, useMenuOpenState, locksStore }) {
+      const lockedIds = React.useSyncExternalStore(locksStore.subscribe, locksStore.getSnapshot)
+      const locked = Array.isArray(lockedIds) && lockedIds.includes(sessionId)
+      const pair = typeof useMenuOpenState === 'function' ? useMenuOpenState() : null
+      const closeMenu = Array.isArray(pair) && typeof pair[1] === 'function' ? pair[1] : null
+
+      const onSelect = () => {
+        if (closeMenu) closeMenu(false)
+        callHost('/lock', { sessionId })
+          .then((payload) => {
+            if (Array.isArray(payload.lockedSessionIds)) locksStore.open(payload.lockedSessionIds)
+            showToast(payload.locked
+              ? '已锁定：这个会话现在不能在回收站插件里删除'
+              : '已解除锁定')
+          })
+          .catch((reason) => showToast('锁定操作失败：' + String(reason.message || reason)))
+      }
+
+      const label = h('span', null, locked ? '解除锁定会话' : '锁定会话')
+      const icon = h('span', { style: { display: 'inline-flex' }, 'aria-hidden': 'true' }, lockGlyph(14))
 
       if (MenuItemButton) {
         return h(MenuItemButton, { icon, onSelect }, label)
@@ -1101,6 +1146,7 @@ window.__ModuleLoader__.load({
       const purgeStore = createStore()
       const attachmentsStore = createStore()
       const recoveryStore = createStore()
+      const locksStore = createStore()
       const slots = ctx.slots
 
       // 左侧边栏的一项：图标 + 标题，和「插件」「自动化任务」同级。
@@ -1121,6 +1167,13 @@ window.__ModuleLoader__.load({
 
       // 会话「⋯」菜单：官方条目的 order 是 pin 100 / rename 200 / fork 300 /
       // archive 400 / session-id 450。用 410 紧跟在「归档会话」下面。
+      slots.inject('sidebar.workspaces.session.menu.item', () => slots.register({
+        name: 'sidebar.workspaces.session.menu.item',
+        id: 'recyclebin-lock',
+        order: 405,
+        inject: () => ({ locksStore }),
+      }, LockSessionMenuItem))
+
       slots.inject('sidebar.workspaces.session.menu.item', () => slots.register({
         name: 'sidebar.workspaces.session.menu.item',
         id: 'recyclebin-delete',
@@ -1145,6 +1198,16 @@ window.__ModuleLoader__.load({
         id: 'recyclebin-recovery',
         inject: () => ({ recoveryStore }),
       }, RecoveryDialog))
+
+      // 载入会话锁名单，供会话菜单里的锁定/解锁按钮显示正确文案。
+      void (async () => {
+        try {
+          const payload = await callHost('/locks', null)
+          locksStore.open(Array.isArray(payload.lockedSessionIds) ? payload.lockedSessionIds : [])
+        } catch {
+          // 读不到锁名单时按“没有锁”处理，不影响其他功能
+        }
+      })()
 
       // 启动补完删除：界面加载后拉一次。
       //   自动搬仍有残留 → 弹窗让用户手动处理
