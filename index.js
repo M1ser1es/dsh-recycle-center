@@ -75,6 +75,19 @@ let recoveryBlocked = []
 /** Windows 回收站监听的版本号；页面轮询它来判断是否需要重新读取列表。 */
 let binWatchVersion = 0
 
+/** 最近一次与 Windows 回收站完整同步的结果，供页面自动刷新时复用，避免重复启动 PowerShell。 */
+let binSyncSnapshot = null
+
+/**
+ * 上次成功同步时，回收站里与 DSH 有关的条目的物理文件名（$R/$I）。
+ * 用来过滤无关条目的删除事件；null 表示还没有基线，遇到事件时先同步一次。
+ */
+let binRelevantNames = null
+
+/** 从回收站投影缓存读到的会话标题缓存；键包含 physical + mtime + size，文件变化后会重新读。 */
+const binTitleCache = new Map()
+const BIN_TITLE_CACHE_LIMIT = 500
+
 /** 启动补完的任务句柄：/recovery 要等它结束再回，避免界面抢在补完之前拿到 null。 */
 let recoveryDone = Promise.resolve()
 
@@ -2582,6 +2595,68 @@ async function syncRecordsWithWindows(ctx) {
   return { binOk: true, items: bin.items, records: kept, discoveries, manualRestored, binRemoved }
 }
 
+/** 用同步结果更新“哪些回收站物理文件名和 DSH 有关”，用于过滤无关事件。 */
+function rememberBinRelevantNames(result) {
+  if (!result || result.binOk !== true || !Array.isArray(result.items)) {
+    binRelevantNames = null
+    return
+  }
+  const names = new Set()
+  for (const item of result.items) {
+    const physical = basename(String((item && item.physical) || ''))
+    if (physical === '') continue
+    names.add(physical.toLowerCase())
+    if (physical.length > 2 && physical[0] === '$') {
+      const kind = physical[1].toUpperCase()
+      if (kind === 'R') names.add(('$I' + physical.slice(2)).toLowerCase())
+      else if (kind === 'I') names.add(('$R' + physical.slice(2)).toLowerCase())
+    }
+  }
+  binRelevantNames = names
+}
+
+/** 列表快照的签名：只有真正影响页面显示的会话/发现项变化时才通知页面重载。 */
+function binSyncSignature(result) {
+  if (!result) return 'null'
+  return JSON.stringify({
+    binOk: result.binOk === true,
+    records: Array.isArray(result.records)
+      ? result.records.map((record) => [
+          record.sid, record.title, record.dir, record.deletedAt, record.expiresAt,
+          record.bytes ?? null,
+          Array.isArray(record.movedFiles) ? record.movedFiles.length : 0,
+          record.restoreInProgress === true,
+        ])
+      : [],
+    discoveries: Array.isArray(result.discoveries)
+      ? result.discoveries.map((item) => [
+          item.sid, item.title, item.project, item.path, item.key, item.size, item.deleted, item.hasRestore,
+        ])
+      : [],
+  })
+}
+
+/**
+ * 把一次同步结果记成快照。
+ * @param {Record<string, any> | null} result
+ * @param {boolean} notify 是否在页面需要重载时递增版本（监听器调用为 true）
+ */
+function rememberBinSync(result, notify) {
+  rememberBinRelevantNames(result)
+  if (!result || result.binOk !== true) {
+    binSyncSnapshot = null
+    if (notify) binWatchVersion += 1
+    return
+  }
+  const signature = binSyncSignature(result)
+  const changed = binSyncSnapshot === null || binSyncSnapshot.signature !== signature
+  // /list 不需要这份完整的回收站条目列表（里面可能带很多附件），只保留页面用到的字段。
+  const cachedResult = { ...result }
+  delete cachedResult.items
+  binSyncSnapshot = { result: cachedResult, signature }
+  if (notify && changed) binWatchVersion += 1
+}
+
 /**
  * 监听当前用户在各卷上的 Windows 回收站目录。
  *
@@ -2615,17 +2690,37 @@ async function startBinWatch(ctx, logger) {
       timer = null
       if (disposed) return
       void withMutationLock(() => syncRecordsWithWindows(ctx))
-        .catch(() => {})
-        .then(() => {
-          if (!disposed) binWatchVersion += 1
+        .then((next) => {
+          if (!disposed) rememberBinSync(next, true)
+        })
+        .catch(() => {
+          if (disposed) return
+          binRelevantNames = null
+          binSyncSnapshot = null
+          binWatchVersion += 1
         })
     }, 350)
     if (timer.unref) timer.unref()
   }
 
+  const isRelevantEvent = (dir, filename) => {
+    if (binRelevantNames === null) return true
+    const name = filename === null || filename === undefined ? '' : String(filename)
+    if (name === '') return true
+    if (name.length < 2 || name[0] !== '$') return false
+    const kind = name[1].toUpperCase()
+    if (kind !== 'I' && kind !== 'R') return false
+    if (binRelevantNames.has(name.toLowerCase())) return true
+    // 新进回收站的条目还不在基线里；确实出现（增加）时同步一次，
+    // 这样新出现的 DSH 条目还能被看到；无关条目的删除则已被上面过滤。
+    try { return existsSync(join(dir, name)) } catch { return false }
+  }
+
   for (const dir of result.dirs) {
     try {
-      const watcher = fsWatch(dir, { persistent: false }, () => schedule())
+      const watcher = fsWatch(dir, { persistent: false }, (eventType, filename) => {
+        if (isRelevantEvent(dir, filename)) schedule()
+      })
       watcher.on('error', () => {})
       watchers.push(watcher)
     } catch (error) {
@@ -2878,8 +2973,15 @@ async function titleFromBinCache(items, sid) {
   try {
     const stat = await fsp.stat(physical)
     if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return null
+    const cacheKey = physical + '\u0000' + stat.size + '\u0000' + stat.mtimeMs
+    if (binTitleCache.has(cacheKey)) return binTitleCache.get(cacheKey)
     const raw = await fsp.readFile(physical, 'utf8')
-    return projectionTitle(JSON.parse(raw))
+    const title = projectionTitle(JSON.parse(raw))
+    if (binTitleCache.size >= BIN_TITLE_CACHE_LIMIT) {
+      binTitleCache.delete(binTitleCache.keys().next().value)
+    }
+    binTitleCache.set(cacheKey, title)
+    return title
   } catch {
     return null
   }
@@ -3294,6 +3396,10 @@ function sendJson(res, status, body) {
  * @param {any} ctx 宿主插件上下文
  */
 export function apply(ctx) {
+  // 新实例不沿用旧实例的同步快照/标题缓存。
+  binSyncSnapshot = null
+  binRelevantNames = null
+  binTitleCache.clear()
   // 插件卸载时关掉后台扫描线程，避免遗留线程。
   ctx.effect(() => () => stopScanWorker(), 'dsh-recycle-center: scan worker')
   // 先把数据目录定下来，再创建状态目录——否则可能建到错误的 home 下。
@@ -3383,8 +3489,23 @@ export function apply(ctx) {
   mount('/list', async (req, res) => {
     // 启动收尾（崩溃的删除/恢复）完成后再读列表
     await recoveryDone.catch(() => {})
+    let fresh = true
+    try {
+      fresh = new URL(String(req.url || '/'), 'http://localhost').searchParams.get('fresh') !== '0'
+    } catch {
+      fresh = true
+    }
     const swept = await withMutationLock(() => sweepExpired(ctx)).catch(() => ({ settled: 0, details: [] }))
-    const sync = await withMutationLock(() => syncRecordsWithWindows(ctx)).catch(() => null)
+    let sync = null
+    // 监听器刚同步过的结果可以直接复用；首次打开、手动刷新、刚做完操作或
+    // 有记录到期时仍然完整核对。
+    if (!fresh && swept.settled === 0 && binSyncSnapshot
+      && binSyncSnapshot.result && binSyncSnapshot.result.binOk === true) {
+      sync = binSyncSnapshot.result
+    } else {
+      sync = await withMutationLock(() => syncRecordsWithWindows(ctx)).catch(() => null)
+      if (sync) rememberBinSync(sync, false)
+    }
     const records = sync && Array.isArray(sync.records) ? sync.records : await listRecords()
     const now = Date.now()
     const entries = records
@@ -3608,6 +3729,14 @@ export const internals = {
   syncRecordsWithWindows,
   titleFromBinCache,
   verifyDeletedTargets,
+  rememberBinRelevantNames,
+  rememberBinSync,
+  getBinSyncDebug: () => ({
+    version: binWatchVersion,
+    snapshot: binSyncSnapshot,
+    relevantNames: binRelevantNames === null ? null : [...binRelevantNames],
+    titleCacheSize: binTitleCache.size,
+  }),
   sharedAttachmentIds,
   sweepExpired,
   volumeProblem,
