@@ -1,3 +1,4 @@
+import { testTempDir } from './temp.mjs'
 /**
  * 会话附件归属：从日志里读「引用了谁」，再从其它会话判断「谁还在引用」。
  *
@@ -12,7 +13,7 @@ import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 
 // DSH_HOME 必须在 import 宿主半之前定下来，否则会读到真实数据目录。
-const home = mkdtempSync(join(tmpdir(), 'dsh-recyclebin-test-'))
+const home = testTempDir('dsh-recyclebin-test-')
 process.env.DSH_HOME = home
 const { internals } = await import('../index.js')
 

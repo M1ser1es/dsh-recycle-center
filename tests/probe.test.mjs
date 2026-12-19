@@ -1,3 +1,4 @@
+import { testTempDir } from './temp.mjs'
 /**
  * probe：删除前的回收站体检。
  *
@@ -23,7 +24,7 @@ test('probe：不存在的路径返回 NOT_FOUND', async () => {
 })
 
 test('probe：真实目录读出大小、卷、文件系统与磁盘类型', { skip: process.platform !== 'win32' }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-probe-'))
+  const dir = testTempDir('dsh-probe-')
   writeFileSync(join(dir, 'a.txt'), 'hello')
 
   const result = await callBin('probe', { path: dir })

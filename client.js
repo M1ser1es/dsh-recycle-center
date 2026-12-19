@@ -841,7 +841,7 @@ window.__ModuleLoader__.load({
 
     /* ── 侧边栏那一页：已删除的会话 + 图片缓存 + 附件仓库 ─────────── */
 
-    function BinPage({ attachmentsStore }) {
+    function BinPage({ attachmentsStore, recoveryStore }) {
       const [entries, setEntries] = React.useState(null)
       const [listError, setListError] = React.useState(null)
       const [busy, setBusy] = React.useState('')
@@ -875,6 +875,9 @@ window.__ModuleLoader__.load({
             if (typeof payload.watchVersion === 'number' && Number.isFinite(payload.watchVersion)) {
               watchVersionRef.current = payload.watchVersion
             }
+            if (Array.isArray(payload.restoreBlocked) && payload.restoreBlocked.length > 0) {
+              recoveryStore.open(payload.restoreBlocked)
+            }
             setListError(null)
           })
           .catch((reason) => {
@@ -882,7 +885,7 @@ window.__ModuleLoader__.load({
             setEntries([])
             setDiscovered([])
           })
-      }, [])
+      }, [recoveryStore])
 
       const loadCache = React.useCallback(() => {
         callHost('/cache', null)
@@ -987,7 +990,13 @@ window.__ModuleLoader__.load({
             }
             loadList()
           })
-          .catch((reason) => setNote({ tone: 'bad', text: '恢复失败：' + String(reason.message || reason), reload: false }))
+          .catch((reason) => {
+            const blocked = reason && reason.payload && Array.isArray(reason.payload.restoreBlocked)
+              ? reason.payload.restoreBlocked
+              : []
+            if (blocked.length > 0) recoveryStore.open(blocked)
+            setNote({ tone: 'bad', text: '恢复失败：' + String(reason.message || reason), reload: false })
+          })
           .finally(() => setBusy(''))
       }
 
@@ -1018,7 +1027,13 @@ window.__ModuleLoader__.load({
             })
             loadList()
           })
-          .catch((reason) => setNote({ tone: 'bad', text: '从 Windows 回收站找回失败：' + String(reason.message || reason), reload: false }))
+          .catch((reason) => {
+            const blocked = reason && reason.payload && Array.isArray(reason.payload.restoreBlocked)
+              ? reason.payload.restoreBlocked
+              : []
+            if (blocked.length > 0) recoveryStore.open(blocked)
+            setNote({ tone: 'bad', text: '从 Windows 回收站找回失败：' + String(reason.message || reason), reload: false })
+          })
           .finally(() => setBusy(''))
       }
 
@@ -1296,31 +1311,35 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(null)
       const cardRef = React.useRef(null)
 
-      const files = []
-      for (const entry of blocked) {
-        for (const file of entry.files) files.push(file)
-      }
+      const restoreEntries = blocked.filter((entry) => entry.kind === 'restore')
+      const deleteEntries = blocked.filter((entry) => entry.kind !== 'restore')
+      const files = deleteEntries.flatMap((entry) => entry.files)
+      const restoreCount = restoreEntries.reduce((count, entry) => count + (Array.isArray(entry.files) ? entry.files.length : 0), 0)
 
       const close = () => { if (!busy) recoveryStore.close() }
       useFocusTrap(cardRef, close)
 
-      // 忽略：放弃这次删除，宿主会把清单当临时文件删掉
+      // 忽略：只放弃“删除未完成”的清单；不会动恢复未完成的条目。
       const ignore = () => {
         setBusy(true)
         setError(null)
         callHost('/recovery/ignore', {})
-          .then(() => recoveryStore.close())
+          .then(() => {
+            if (restoreEntries.length === 0) recoveryStore.close()
+            else setBlocked(restoreEntries)
+          })
           .catch((reason) => setError(String(reason.message || reason)))
           .finally(() => setBusy(false))
       }
 
-      // 已删除：重新核对清单上的文件是否还在原位，还在的留在列表里
+      // 已删除：重新核对删除清单上的文件是否还在原位，还在的留在列表里。
       const confirmDone = () => {
         setBusy(true)
         setError(null)
         callHost('/recovery/retry', {})
           .then((payload) => {
-            const next = Array.isArray(payload.blocked) ? payload.blocked : []
+            const nextDelete = Array.isArray(payload.blocked) ? payload.blocked : []
+            const next = [...nextDelete, ...restoreEntries]
             if (next.length === 0) {
               recoveryStore.close()
               return
@@ -1331,22 +1350,69 @@ window.__ModuleLoader__.load({
           .finally(() => setBusy(false))
       }
 
+      // 重新检查恢复：手动把缺的文件放回原位后，让宿主再补一遍并挂回工作区。
+      const retryRestore = () => {
+        setBusy(true)
+        setError(null)
+        callHost('/recovery/restore-retry', {})
+          .then((payload) => {
+            const nextRestore = Array.isArray(payload.restoreBlocked) ? payload.restoreBlocked : []
+            const next = [...deleteEntries, ...nextRestore]
+            if (next.length === 0) {
+              recoveryStore.close()
+              window.location.reload()
+              return
+            }
+            setBlocked(next)
+            if (nextRestore.length === 0) window.location.reload()
+          })
+          .catch((reason) => setError(String(reason.message || reason)))
+          .finally(() => setBusy(false))
+      }
+
       return h('div', { className: 'dsb-overlay' },
         h('div', { className: 'dsb-card wide', role: 'dialog', 'aria-modal': 'true', ref: cardRef },
-          h('p', { className: 'dsb-title' }, '上次删除没有完成'),
-          h('p', { className: 'dsb-sub' },
-            '上次删除会话时进程被意外中断，未能将下列文件移进回收站，需手动操作。'),
-          h('ul', { className: 'dsb-recovery-list' },
-            files.map((file, index) => h('li', { key: String(index), title: String(file.path || '') }, String(file.name || file.path || '')))),
+          restoreEntries.length > 0
+            ? h('div', null,
+                h('p', { className: 'dsb-title' }, restoreCount > 0 ? '恢复没有完成' : '恢复检查'),
+                h('p', { className: 'dsb-sub' },
+                  '以下文件还没能回到原位置。请按列表中的原因手动处理；处理完点「重新检查恢复」，插件会继续补齐剩余文件并挂回工作区。'),
+                restoreEntries.map((entry) => h('div', { key: 'restore-' + entry.sid },
+                  h('p', { className: 'dsb-sub', style: { marginTop: 8, fontWeight: 600 } }, '会话：' + String(entry.title || entry.sid)),
+                  h('ul', { className: 'dsb-recovery-list' },
+                    (entry.files || []).map((file, index) => h('li', { key: String(index), title: String(file.path || '') },
+                      String(file.name || file.path || '') + (file.reason ? ' — ' + String(file.reason) : '')))))),
+                h('p', { className: 'dsb-sub', style: { marginTop: 10 } },
+                  '怎么手动处理：在 Windows 回收站里找到这些文件并放回原位置（或从其他备份恢复），然后点「重新检查恢复」。点「稍后处理」只会关闭本窗口，不会删除任何文件。'))
+            : null,
+          deleteEntries.length > 0
+            ? h('div', { style: restoreEntries.length > 0 ? { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)' } : null },
+                h('p', { className: 'dsb-title' }, '上次删除没有完成'),
+                h('p', { className: 'dsb-sub' },
+                  '上次删除会话时进程被意外中断，未能将下列文件移进回收站，需手动操作。'),
+                h('ul', { className: 'dsb-recovery-list' },
+                  files.map((file, index) => h('li', { key: String(index), title: String(file.path || '') }, String(file.name || file.path || '')))),
+                h('p', { className: 'dsb-sub', style: { marginTop: 10 } },
+                  '在文件资源管理器里把这些文件移进回收站后点「已删除」重新核对；点「忽略」则放弃这次删除。'))
+            : null,
           error !== null
             ? h('div', { className: 'dsb-verdict bad', style: { marginTop: 10 } }, error)
             : null,
-          h('p', { className: 'dsb-sub', style: { marginTop: 10 } },
-            '在文件资源管理器里把这些文件移进回收站后点「已删除」重新核对；点「忽略」则放弃这次删除。'),
           h('div', { className: 'dsb-foot' },
-            h('button', { type: 'button', className: 'dsb-btn', disabled: busy, onClick: ignore }, '忽略'),
-            h('button', { type: 'button', className: 'dsb-btn danger', disabled: busy, onClick: confirmDone },
-              busy ? '核对中…' : '已删除'))))
+            restoreEntries.length > 0
+              ? h('button', { type: 'button', className: 'dsb-btn', disabled: busy, onClick: close }, '稍后处理')
+              : null,
+            restoreEntries.length > 0
+              ? h('button', { type: 'button', className: 'dsb-btn danger', disabled: busy, onClick: retryRestore },
+                  busy ? '检查中…' : '重新检查恢复')
+              : null,
+            deleteEntries.length > 0
+              ? h('button', { type: 'button', className: 'dsb-btn', disabled: busy, onClick: ignore }, '忽略')
+              : null,
+            deleteEntries.length > 0
+              ? h('button', { type: 'button', className: 'dsb-btn danger', disabled: busy, onClick: confirmDone },
+                  busy ? '核对中…' : '已删除')
+              : null)))
     }
 
     /* ── 挂载 ──────────────────────────────────────────────────────── */
@@ -1372,7 +1438,7 @@ window.__ModuleLoader__.load({
       slots.inject('main', () => slots.register({
         name: 'main',
         key: PANEL_ID,
-        inject: () => ({ attachmentsStore }),
+        inject: () => ({ attachmentsStore, recoveryStore }),
       }, BinPage))
 
       // 会话「⋯」菜单：官方条目的 order 是 pin 100 / rename 200 / fork 300 /
@@ -1425,7 +1491,10 @@ window.__ModuleLoader__.load({
       void (async () => {
         try {
           const payload = await callHost('/recovery', null)
-          const blocked = payload && Array.isArray(payload.blocked) ? payload.blocked : []
+          const blocked = [
+            ...(payload && Array.isArray(payload.blocked) ? payload.blocked : []),
+            ...(payload && Array.isArray(payload.restoreBlocked) ? payload.restoreBlocked : []),
+          ]
           if (blocked.length > 0) {
             recoveryStore.open(blocked)
             return

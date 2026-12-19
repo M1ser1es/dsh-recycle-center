@@ -84,6 +84,12 @@ let lastRecovery = null
  */
 let recoveryBlocked = []
 
+/**
+ * 启动时继续恢复但仍有文件缺失的条目，供界面弹窗指导用户手动处理。
+ * 每项：{ sid, title, kind: 'restore', files: [{ path, name, reason }] }
+ */
+let restoreBlocked = []
+
 /** Windows 回收站监听的版本号；页面轮询它来判断是否需要重新读取列表。 */
 let binWatchVersion = 0
 
@@ -277,6 +283,75 @@ async function disposeManifest(sid) {
   }
 }
 
+/* ── “从 Windows 回收站找回”的恢复计划 ──────────────────────────────── */
+
+function restoringDir() {
+  return join(stateRoot(), 'restoring')
+}
+
+function restorePlanPath(sid) {
+  return join(restoringDir(), sid + '.json')
+}
+
+/**
+ * 原子地写一份“找回计划”。它只包含找回所需的路径和 id，不含对话正文。
+ * 计划在全部恢复完成或用户明确放弃后删除；失败时保留，下次继续补完。
+ */
+async function writeRestorePlan(plan) {
+  if (!isSafeSessionId(plan.sid)) throw new Error('会话 id 不合法')
+  await fsp.mkdir(restoringDir(), { recursive: true })
+  const target = restorePlanPath(plan.sid)
+  const tmp = target + '.tmp-' + process.pid
+  await fsp.writeFile(tmp, JSON.stringify(plan, null, 2) + '\n', 'utf8')
+  await fsp.rename(tmp, target)
+}
+
+async function readRestorePlan(sid) {
+  if (!isSafeSessionId(sid)) return null
+  try {
+    const plan = JSON.parse(await fsp.readFile(restorePlanPath(sid), 'utf8'))
+    if (plan === null || typeof plan !== 'object' || plan.sid !== sid || typeof plan.dir !== 'string') return null
+    return plan
+  } catch {
+    return null
+  }
+}
+
+async function listRestorePlans() {
+  let names
+  try {
+    names = await fsp.readdir(restoringDir())
+  } catch {
+    return []
+  }
+  const plans = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const sid = name.slice(0, -'.json'.length)
+    if (!isSafeSessionId(sid)) continue
+    const plan = await readRestorePlan(sid)
+    if (plan !== null) plans.push(plan)
+  }
+  return plans
+}
+
+async function disposeRestorePlan(sid) {
+  if (!isSafeSessionId(sid)) return false
+  const target = restorePlanPath(sid)
+  try {
+    const stat = await fsp.lstat(target)
+    if (stat.isSymbolicLink() || !stat.isFile()) return false
+  } catch {
+    return true
+  }
+  try {
+    await fsp.unlink(target)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * 清单里的路径必须落在允许的三个根目录下，越界的一律丢弃。
  *
@@ -447,7 +522,7 @@ function recordPath(sid) {
  * @property {number|null} bytes 删除时移走的总字节数（旧记录没有这个字段）
  * @property {boolean} wasArchived 删除前是否处于归档状态
  * @property {boolean} wasPinned 删除前是否处于置顶状态
- * @property {boolean} restoreInProgress 是否有一次恢复刚开始就中断了（用于启动时回滚半恢复状态）
+ * @property {boolean} restoreInProgress 是否有一次恢复还没完成（启动时继续向前补完）
  */
 
 /**
@@ -1986,6 +2061,131 @@ async function recycleResurrected(paths) {
 
 /* ── 恢复 ─────────────────────────────────────────────────────────────── */
 
+/** 更新某个会话的“恢复未完成”弹窗条目；entry 传 null 表示清掉。 */
+function setRestoreBlockedEntry(sid, entry) {
+  restoreBlocked = restoreBlocked.filter((item) => item.sid !== sid)
+  if (entry) restoreBlocked.push(entry)
+}
+
+function restoreBlockedEntry(sid, title, failures) {
+  const seen = new Set()
+  const files = []
+  for (const failure of failures) {
+    const path = String((failure && failure.path) || '')
+    if (path === '' || seen.has(path)) continue
+    seen.add(path)
+    files.push({
+      path,
+      name: String((failure && failure.name) || basename(path)),
+      reason: String((failure && (failure.reason || failure.error || failure.code)) || '未知原因'),
+    })
+  }
+  return { sid, title: String(title || sid), kind: 'restore', files }
+}
+
+/**
+ * 尝试把一条原位置缺失的路径从 Windows 回收站取回。
+ * 只负责这一个文件；失败时返回给调用方汇总，不在这里决定是否回滚。
+ */
+async function tryRestoreMissingPath(path, binItems) {
+  if (existsSync(path)) return { ok: true }
+  const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
+  const match = matchBinItem(binItems, path, parent)
+  const blocked = restoreBlockReason(match)
+  if (blocked !== null) {
+    const code = match.status === 'none'
+      ? 'NOT_IN_BIN'
+      : match.status === 'ambiguous' ? 'AMBIGUOUS_BIN' : 'NO_RESTORE_VERB'
+    return { ok: false, path, name: basename(path), code, error: blocked, reason: blocked }
+  }
+  const args = { name: basename(path), location: parent }
+  if (match.item && typeof match.item.physical === 'string' && match.item.physical !== '') {
+    args.physical = match.item.physical
+  }
+  const result = await binCall('restore', args)
+  if (result && result.ok === true && existsSync(path)) return { ok: true, restored: true }
+  const reason = String((result && (result.reason || result.error || result.code)) || '系统没有完成还原（原因未知）')
+  return { ok: false, path, name: basename(path), code: (result && result.code) || 'RESTORE_FAILED', error: reason, reason }
+}
+
+/**
+ * 继续完成一条删除记录的恢复：只向前补文件，不再把已恢复的文件退回回收站。
+ * 所有能补的文件都补完后挂回工作区、恢复状态并清理记录；仍有缺失则保留
+ * restoreInProgress 和 restoreBlocked，供弹窗告知用户手动处理后重试。
+ */
+async function continueRecordRestore(ctx, record, prelistedBin) {
+  const sid = record.sid
+  const allowed = managedRoots()
+  const failures = []
+  const restored = []
+  const rawPaths = [...new Set([record.dir, ...record.movedFiles])]
+  const paths = []
+  for (const path of rawPaths) {
+    if (typeof path !== 'string' || !allowed.some((root) => isInside(root, path))) {
+      failures.push({ path: String(path || ''), name: basename(String(path || '')), reason: '记录里的路径不在允许恢复的范围内' })
+      continue
+    }
+    paths.push(path)
+  }
+  const bin = prelistedBin || await listBinItems(allowed)
+  for (const path of paths) {
+    if (existsSync(path)) continue
+    if (!bin.ok) {
+      failures.push({ path, name: basename(path), code: 'BIN_LIST_FAILED', reason: '读不到 Windows 回收站列表：' + bin.error })
+      continue
+    }
+    const attempt = await tryRestoreMissingPath(path, bin.items)
+    if (attempt.ok) {
+      if (attempt.restored) restored.push(path)
+    } else {
+      failures.push(attempt)
+    }
+  }
+  if (failures.length > 0) {
+    const entry = restoreBlockedEntry(sid, record.title, failures)
+    setRestoreBlockedEntry(sid, entry)
+    return {
+      ok: false,
+      code: 'RESTORE_INCOMPLETE',
+      error: '恢复未完成：' + failures
+        .map((failure) => basename(String(failure.path || '')) + '：' + String(failure.reason || failure.error || failure.code || '未知原因'))
+        .join('；'),
+      sessionId: sid,
+      dir: record.dir,
+      restored,
+      failures,
+      restoreBlocked: [entry],
+    }
+  }
+
+  // 文件已经全部补齐：继续挂回工作区、原位置和状态，再清理记录。
+  const attach = await reattachRestoredRecord(ctx, record)
+  let recordCleared = false
+  try {
+    const wiped = await binCall('recycle', { paths: [recordPath(sid)] })
+    const wipedRow = wiped && Array.isArray(wiped.results) ? wiped.results[0] : null
+    recordCleared = Boolean(wipedRow && wipedRow.ok === true)
+    if (!recordCleared) await archiveRecord(record)
+  } catch {
+    await archiveRecord(record)
+  }
+  setRestoreBlockedEntry(sid, null)
+  return {
+    ok: true,
+    sessionId: sid,
+    dir: record.dir,
+    restored,
+    failures: [],
+    reattached: attach.reattached,
+    positionRestored: attach.positionRestored,
+    attachError: attach.attachError,
+    archivedRestored: attach.archivedRestored,
+    pinnedRestored: attach.pinnedRestored,
+    stateErrors: attach.stateErrors,
+    recordCleared,
+  }
+}
+
 /**
  * 把一条记录对应的文件从回收站取回来，再挂回原工作区的原位置。
  * @param {any} ctx
@@ -1998,9 +2198,7 @@ async function restoreSession(ctx, sid) {
   const record = await readRecord(sid)
   if (!record) return { ok: false, code: 'NOT_TRACKED', error: '没有这个会话的删除记录（可能已超过 7 天，或不是本插件删的）' }
   if (Date.now() > record.expiresAt) return { ok: false, code: 'EXPIRED', error: '已超过 7 天保留期，这条记录不再支持恢复' }
-  if (record.restoreInProgress === true) {
-    return { ok: false, code: 'RESTORE_IN_PROGRESS', error: '上一次恢复没有完成；记录仍然保留，请重启 DSH 让它回滚半恢复的文件后再试。' }
-  }
+  const resuming = record.restoreInProgress === true
   if (!isInside(sessionsRoot(), record.dir)) {
     return { ok: false, code: 'BAD_DIR', error: '记录里的原始目录不在会话存储根内，已拒绝恢复' }
   }
@@ -2029,6 +2227,10 @@ async function restoreSession(ctx, sid) {
       conflicts: invalid,
       failures: invalid.map((path) => ({ path, code: 'OUT_OF_SCOPE', error: '记录里的路径不在允许范围内' })),
     }
+  }
+  if (resuming) {
+    // 上次恢复没完成（可能是崩溃/失败）：继续向前补完，不再回滚。
+    return continueRecordRestore(ctx, record)
   }
   if (existsSync(record.dir)) {
     return { ok: false, code: 'ALREADY_BACK', error: '原位置已经有同名目录了，先处理它再恢复' }
@@ -2073,6 +2275,18 @@ async function restoreSession(ctx, sid) {
     }
   }
   if (binFailures.length > 0) {
+    const entry = restoreBlockedEntry(sid, record.title, binFailures)
+    try {
+      await writeRecord({ ...record, restoreInProgress: true })
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'RESTORE_JOURNAL_FAILED',
+        error: '没能记录恢复状态：' + String((error && error.message) || error),
+        failures: binFailures,
+      }
+    }
+    setRestoreBlockedEntry(sid, entry)
     return {
       ok: false,
       code: 'BIN_PRECHECK_FAILED',
@@ -2080,13 +2294,14 @@ async function restoreSession(ctx, sid) {
         + binFailures.map((failure) => basename(failure.path) + '：' + failure.error).join('；')
         + '。未移动任何文件。',
       failures: binFailures,
+      restoreBlocked: [entry],
     }
   }
 
-  // 在移动第一个文件之前把“恢复进行中”写进记录：
-  // 进程中途崩溃时，下次启动就知道要把已经还原的文件送回回收站，而不是留下半恢复状态。
+  // 先保存“恢复未完成”的状态；后续任何时刻中断，下次启动都继续向前补完。
+  const activeRecord = { ...record, restoreInProgress: true }
   try {
-    await writeRecord({ ...record, restoreInProgress: true })
+    await writeRecord(activeRecord)
   } catch (error) {
     return {
       ok: false,
@@ -2094,126 +2309,15 @@ async function restoreSession(ctx, sid) {
       error: '没能记录恢复状态，未做任何移动：' + String((error && error.message) || error),
     }
   }
-
-  const restored = []
-  const failures = []
-  // 逐个从回收站取回。预检已经保证开始前这些位置都是空的；
-  // 循环中再出现同名条目说明被别的程序抢先占用，同样不覆盖。
-  for (const path of paths) {
-    if (existsSync(path)) {
-      failures.push({ path, code: 'CONFLICT', error: '原位置已被占用（恢复过程中出现了同名条目）' })
-      continue
-    }
-    // 回收站里记的是「原位置」的长路径。如果记录里存的是 8.3 短名
-    // （比如 C:\Users\Name~1\…），直接拿 dirname 去比会对不上，
-    // 所以先把父目录解析成长路径再作为匹配依据。
-    const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
-    const result = await binCall('restore', { name: basename(path), location: parent })
-    if (result.ok && existsSync(path)) restored.push(path)
-    else failures.push({ path, code: result.code || 'RESTORE_FAILED', error: result.error })
-  }
-
-  if (failures.length > 0) {
-    // 事务回滚：把已经取回的文件重新送回回收站，让记录保持可重试的“已删除”状态。
-    if (restored.length > 0) {
-      await binCall('recycle', { paths: restored })
-    }
-    // 只看这次恢复过程中确实搬出来的文件；预检之后才出现的占用不是我们搬的，不能记成回滚失败。
-    const remaining = restored.filter((path) => existsSync(path))
-    const detail = failures
-      .map((failure) => basename(failure.path) + '：' + String(failure.error || failure.code || '未知原因'))
-      .join('；')
-    if (remaining.length === 0) {
-      try {
-        await writeRecord({ ...record, restoreInProgress: false })
-      } catch {
-        // 写不回也没关系：启动恢复会看到 restoreInProgress 并把残留收尾
-      }
-      return {
-        ok: false,
-        code: failures[0].code || 'RESTORE_FAILED',
-        error: '从回收站还原失败，已回滚到恢复前（文件仍在 Windows 回收站里）：' + detail,
-        failures,
-        rollback: { restored, failed: [] },
-      }
-    }
-    return {
-      ok: false,
-      code: 'RESTORE_ROLLBACK_FAILED',
-      error: '恢复失败，且有 ' + remaining.length + ' 个文件没能放回 Windows 回收站：'
-        + remaining.map((path) => basename(path)).join('、')
-        + '。记录保留，重启 DSH 后会再次尝试收尾。',
-      failures,
-      rollback: { restored, failed: remaining },
-    }
-  }
-
-  // 文件回来了，再挂回工作区，并尽量放回原来的位置。
-  let reattached = false
-  let positionRestored = false
-  let attachError = null
-  if (record.workspaceId) {
-    const registry = registryOf(ctx)
-    const ws = registry && typeof registry.get === 'function' ? registry.get(record.workspaceId) : undefined
-    if (ws && typeof ws.attachSession === 'function') {
-      try {
-        await ws.attachSession(sid)
-        reattached = true
-        if (typeof ws.insertSessionBefore === 'function') {
-          try {
-            await ws.insertSessionBefore(sid, record.beforeSid === null ? undefined : record.beforeSid)
-            positionRestored = true
-          } catch {
-            // 原来那个「后面的会话」可能已经被删了；位置放不回去，但会话已经在列表里。
-          }
-        }
-      } catch (error) {
-        attachError = String((error && error.message) || error)
-      }
-    } else {
-      attachError = '原来的工作区已经不在了'
-    }
-  } else {
-    attachError = '删除时它就不在任何工作区里'
-  }
-
-  // 再把归档 / 置顶状态放回去。即使工作区挂载失败，只要会话文件回来了就仍然尝试；
-  // 状态恢复失败只报告，不回滚已经完成的文件恢复。
-  const flagRestore = await restoreWorkspaceFlags(ctx, sid, {
-    archived: record.wasArchived === true,
-    pinned: record.wasPinned === true,
-  })
-
-  // 恢复成功后不再往 restored/ 里留一份归档：这条记录也移进回收站，
-  // 插件的状态目录里就什么都不剩。万一移不动（被占用等），退回本地归档，
-  // 至少不会让一条已经恢复的记录重新出现在「可恢复」列表里。
-  const wiped = await binCall('recycle', { paths: [recordPath(sid)] })
-  const wipedRow = wiped && Array.isArray(wiped.results) ? wiped.results[0] : null
-  const recordCleared = Boolean(wipedRow && wipedRow.ok === true)
-  if (!recordCleared) await archiveRecord(record)
-
-  return {
-    ok: true,
-    sessionId: sid,
-    dir: record.dir,
-    restored,
-    failures,
-    reattached,
-    positionRestored,
-    attachError,
-    archivedRestored: flagRestore.restored.archived,
-    pinnedRestored: flagRestore.restored.pinned,
-    stateErrors: flagRestore.errors,
-    recordCleared,
-  }
+  return continueRecordRestore(ctx, activeRecord, bin)
 }
 
 /**
  * 启动时收尾上次没完成的恢复。
  *
- * 记录里带着 restoreInProgress=true 说明恢复在移动文件途中被打断。事务语义要求
- * 回到「已删除、可重试」的状态：把已经回到原位的文件重新送进 Windows 回收站，
- * 顺便撤销可能已经挂回的工作区和归档/置顶状态，并保留删除记录。
+ * 记录里带着 restoreInProgress=true 说明恢复在移动文件途中被打断。
+ * 用户点的是恢复，所以这里继续补完缺失文件、挂回工作区并恢复状态；
+ * 若仍有文件缺失，保留记录并写入 restoreBlocked 供界面弹窗说明原因。
  *
  * @param {any} ctx
  * @param {any} [logger]
@@ -2224,57 +2328,47 @@ async function recoverInterruptedRestores(ctx, logger) {
   try {
     records = await listRecords()
   } catch {
-    return { count: 0 }
+    return { count: 0, blocked: restoreBlocked }
   }
-  const allowed = managedRoots()
+  restoreBlocked = []
   let count = 0
+
   for (const record of records) {
     if (record.restoreInProgress !== true) continue
-    const candidates = [...new Set([record.dir, ...record.movedFiles])]
-      .filter((path) => typeof path === 'string' && allowed.some((root) => isInside(root, path)))
-    const existing = candidates.filter((path) => existsSync(path))
-    if (existing.length > 0) {
-      await binCall('recycle', { paths: existing })
-    }
-    const still = candidates.filter((path) => existsSync(path))
-    if (still.length > 0) {
-      try {
-        logger?.warn?.('dsh-recycle-center: 恢复回滚未完成，保留记录 ' + record.sid + '：' + still.map((path) => basename(path)).join('、'))
-      } catch {
-        // ignore
-      }
-      continue
-    }
-    if (ctx) {
-      try {
-        const ws = workspaceOf(ctx, record.sid)
-        if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(record.sid)) {
-          await ws.detachSession(record.sid)
-        }
-      } catch {
-        // 撤销挂载失败不阻止把记录恢复成可重试状态
-      }
-      try {
-        const current = workspaceFlagsOf(ctx, record.sid)
-        if (current.archived || current.pinned) {
-          await clearWorkspaceFlags(ctx, record.sid, current)
-        }
-      } catch {
-        // 同上
-      }
-    }
     try {
-      await writeRecord({ ...record, restoreInProgress: false })
-      count += 1
-    } catch (error) {
-      try {
-        logger?.warn?.('dsh-recycle-center: 清理恢复标记失败 ' + record.sid + '：' + String((error && error.message) || error))
-      } catch {
-        // ignore
+      const result = await continueRecordRestore(ctx, record)
+      if (result.ok) count += 1
+      else {
+        try { logger?.warn?.('dsh-recycle-center: 恢复未完成，等待用户处理 ' + record.sid) } catch { /* ignore */ }
       }
+    } catch (error) {
+      const entry = restoreBlockedEntry(record.sid, record.title, [{
+        path: record.dir,
+        name: basename(record.dir),
+        reason: '继续恢复时出错：' + String((error && error.message) || error),
+      }])
+      setRestoreBlockedEntry(record.sid, entry)
+      try { logger?.warn?.('dsh-recycle-center: 继续恢复出错 ' + record.sid + '：' + String((error && error.message) || error)) } catch { /* ignore */ }
     }
   }
-  return { count }
+
+  // 没有删除记录、由“从 Windows 回收站找回”创建的恢复计划。
+  for (const plan of await listRestorePlans()) {
+    try {
+      const result = await continueBinRestorePlan(ctx, plan)
+      if (result.ok) count += 1
+    } catch (error) {
+      const entry = restoreBlockedEntry(plan.sid, plan.title, [{
+        path: plan.dir,
+        name: basename(plan.dir),
+        reason: '继续找回时出错：' + String((error && error.message) || error),
+      }])
+      setRestoreBlockedEntry(plan.sid, entry)
+      try { logger?.warn?.('dsh-recycle-center: 继续找回出错 ' + plan.sid + '：' + String((error && error.message) || error)) } catch { /* ignore */ }
+    }
+  }
+
+  return { count, blocked: restoreBlocked }
 }
 
 /**
@@ -2288,11 +2382,218 @@ async function recoverInterruptedRestores(ctx, logger) {
  * @param {string} sid
  * @param {unknown} key
  */
+async function attachDiscoveredSession(ctx, sid, dir) {
+  let reattached = false
+  let attachError = null
+  const cwd = await readSessionCwd(dir)
+  if (cwd === null) {
+    attachError = '会话日志里没有可用的工作区路径'
+  } else {
+    const registry = registryOf(ctx)
+    let ws = null
+    try {
+      if (registry && typeof registry.resolveByPath === 'function') ws = await registry.resolveByPath(cwd)
+    } catch {
+      ws = null
+    }
+    if (!ws && registry && typeof registry.list === 'function') {
+      try {
+        const lower = cwd.toLowerCase()
+        ws = registry.list().find((candidate) => String(candidate.path || '').toLowerCase() === lower)
+      } catch {
+        ws = null
+      }
+    }
+    if (ws && typeof ws.attachSession === 'function') {
+      try {
+        await ws.attachSession(sid)
+        reattached = true
+      } catch (error) {
+        attachError = String((error && error.message) || error)
+      }
+    } else {
+      attachError = '找不到 cwd 对应的工作区'
+    }
+  }
+  return { reattached, attachError }
+}
+
+/**
+ * 继续完成“从 Windows 回收站找回”：只补缺失的文件，不把已找回的文件退回。
+ * 仍有文件缺失时保留恢复计划，并写入 restoreBlocked 以便界面弹窗说明原因。
+ */
+async function continueBinRestorePlan(ctx, plan, prelistedBin) {
+  const sid = String(plan.sid || '')
+  const dir = String(plan.dir || '')
+  const title = String(plan.title || sid)
+  if (!isSafeSessionId(sid) || dir === '' || !isInside(sessionsRoot(), dir)) {
+    const entry = restoreBlockedEntry(isSafeSessionId(sid) ? sid : 'invalid', title, [{
+      path: dir || '会话目录', name: basename(dir || '会话目录'), reason: '恢复计划里的路径不合法',
+    }])
+    if (isSafeSessionId(sid)) setRestoreBlockedEntry(sid, entry)
+    return { ok: false, code: 'BAD_DIR', error: '恢复计划里的路径不合法', failures: entry.files, restoreBlocked: [entry] }
+  }
+
+  const allowed = managedRoots()
+  const bin = prelistedBin || await listBinItems(allowed)
+  const failures = []
+  const restored = []
+  const restoredAttachmentIds = new Set()
+  const warnings = []
+
+  if (!existsSync(dir)) {
+    if (!bin.ok) {
+      failures.push({ path: dir, name: basename(dir), reason: '读不到 Windows 回收站列表：' + bin.error })
+    } else {
+      let candidates = bin.items.filter((item) => isSessionBinItem(item, sessionsRoot()) && String(item.name) === sid)
+      if (typeof plan.key === 'string' && plan.key !== '') {
+        const keyed = candidates.filter((item) => binItemKey(item) === plan.key)
+        if (keyed.length > 0) candidates = keyed
+      }
+      if (candidates.length === 0) {
+        failures.push({ path: dir, name: basename(dir), reason: 'Windows 回收站里找不到这个会话目录' })
+      } else if (candidates.length > 1) {
+        failures.push({ path: dir, name: basename(dir), reason: 'Windows 回收站里有多个同名会话目录，无法确定是哪一个' })
+      } else {
+        const item = candidates[0]
+        if (item.hasRestore !== true) {
+          failures.push({ path: dir, name: basename(dir), reason: '回收站条目上没有找到「还原」动作，请手动在资源管理器里还原' })
+        } else {
+          const attempt = await tryRestoreMissingPath(dir, [item])
+          if (attempt.ok) {
+            if (attempt.restored) restored.push(dir)
+          } else {
+            failures.push(attempt)
+          }
+        }
+      }
+    }
+  }
+
+  if (!existsSync(dir)) {
+    if (failures.length === 0) failures.push({ path: dir, name: basename(dir), reason: '会话目录还没能恢复' })
+    const entry = restoreBlockedEntry(sid, title, failures)
+    setRestoreBlockedEntry(sid, entry)
+    return {
+      ok: false,
+      code: 'RESTORE_INCOMPLETE',
+      error: '找回未完成：' + failures
+        .map((failure) => basename(String(failure.path || '')) + '：' + String(failure.reason || failure.error || failure.code || '未知原因'))
+        .join('；'),
+      sessionId: sid,
+      title,
+      dir,
+      restored,
+      failures,
+      missingAttachments: [],
+      missingAttachmentCount: failures.length,
+      restoreBlocked: [entry],
+    }
+  }
+
+  if (!bin.ok) {
+    failures.push({ path: dir, name: 'Windows 回收站列表', reason: '读不到 Windows 回收站列表：' + bin.error })
+  } else {
+    // 索引文件是可再生的；能补就补，补不动或回收站里没有就留给 DSH 重建。
+    const cachePath = projCacheFile(sid)
+    if (!existsSync(cachePath)) {
+      const match = matchBinItem(bin.items, cachePath, dirname(cachePath))
+      if (restoreBlockReason(match) === null) {
+        const attempt = await tryRestoreMissingPath(cachePath, bin.items)
+        if (attempt.ok) {
+          if (attempt.restored) restored.push(cachePath)
+        } else {
+          failures.push(attempt)
+        }
+      }
+    }
+
+    const scan = await attachmentsOf(dir)
+    if (!scan.ok) {
+      failures.push({
+        path: dir,
+        name: '会话日志',
+        reason: '读不到或解析不了会话日志，无法确认附件是否齐全：' + String(scan.reason || '未知原因'),
+      })
+    } else {
+      for (const id of scan.ids) {
+        let foundAny = false
+        let idFailure = false
+        const candidates = attachmentCandidatePaths(id)
+        for (const target of candidates) {
+          if (existsSync(target)) {
+            foundAny = true
+            continue
+          }
+          const match = matchBinItem(bin.items, target, dirname(target))
+          if (restoreBlockReason(match) !== null) continue
+          const attempt = await tryRestoreMissingPath(target, bin.items)
+          if (attempt.ok) {
+            if (attempt.restored) restored.push(target)
+            foundAny = true
+            restoredAttachmentIds.add(id)
+          } else {
+            failures.push({ ...attempt, attachmentId: id })
+            idFailure = true
+          }
+        }
+        if (!foundAny && !idFailure) {
+          failures.push({
+            path: candidates[0] || id,
+            name: id,
+            reason: 'Windows 回收站里找不到这个附件的任何产物',
+          })
+        }
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    const entry = restoreBlockedEntry(sid, title, failures)
+    setRestoreBlockedEntry(sid, entry)
+    return {
+      ok: false,
+      code: 'RESTORE_INCOMPLETE',
+      error: '找回未完成：' + failures
+        .map((failure) => basename(String(failure.path || '')) + '：' + String(failure.reason || failure.error || failure.code || '未知原因'))
+        .join('；'),
+      sessionId: sid,
+      title,
+      dir,
+      restored,
+      restoredAttachments: restoredAttachmentIds.size,
+      missingAttachments: failures.slice(0, 50).map((failure) => failure.name || basename(String(failure.path || ''))),
+      missingAttachmentCount: failures.length,
+      warnings,
+      restoreBlocked: [entry],
+    }
+  }
+
+  const attach = await attachDiscoveredSession(ctx, sid, dir)
+  await disposeRestorePlan(sid)
+  setRestoreBlockedEntry(sid, null)
+  return {
+    ok: true,
+    sessionId: sid,
+    title,
+    dir,
+    restored,
+    restoredAttachments: restoredAttachmentIds.size,
+    missingAttachments: [],
+    missingAttachmentCount: 0,
+    warnings,
+    reattached: attach.reattached,
+    attachError: attach.attachError,
+  }
+}
+
 async function restoreBinSession(ctx, sid, key) {
   if (!isSafeSessionId(sid)) return { ok: false, code: 'BAD_ID', error: '会话 id 不合法' }
   if (await readRecord(sid)) {
     return { ok: false, code: 'TRACKED', error: '这个会话还有删除记录，请使用列表里的「恢复」按钮。' }
   }
+  const existingPlan = await readRestorePlan(sid)
+  if (existingPlan) return continueBinRestorePlan(ctx, existingPlan)
   if ((await findSessionDirs(sid)).length > 0) {
     return { ok: false, code: 'ALREADY_BACK', error: '这个会话目录已经回到原位了，请刷新页面查看。' }
   }
@@ -2333,108 +2634,21 @@ async function restoreBinSession(ctx, sid, key) {
   }
 
   const title = (await titleFromBinCache(bin.items, sid)) || sid
-  const restored = []
-  const warnings = []
-
-  const restoredDir = await binCall('restore', {
-    physical: String(item.physical || ''),
-    name: String(item.name || ''),
-    location: String(item.location || ''),
-  })
-  if (!restoredDir || restoredDir.ok !== true || !existsSync(dir)) {
-    return {
-      ok: false,
-      code: (restoredDir && restoredDir.code) || 'RESTORE_FAILED',
-      error: '从回收站还原会话目录失败：' + String((restoredDir && (restoredDir.reason || restoredDir.error || restoredDir.code)) || '未知原因'),
-    }
-  }
-  restored.push(dir)
-
-  // 索引文件（投影缓存）不是必需的，但能一起找回就一起找回。
-  const cachePath = projCacheFile(sid)
-  if (!existsSync(cachePath)) {
-    const match = matchBinItem(bin.items, cachePath, dirname(cachePath))
-    if (restoreBlockReason(match) === null) {
-      const result = await binCall('restore', { name: basename(cachePath), location: dirname(cachePath) })
-      if (result && result.ok === true && existsSync(cachePath)) restored.push(cachePath)
-      else warnings.push('索引文件没能还原：' + String((result && (result.reason || result.error || result.code)) || '未知原因'))
-    }
-  }
-
-  // 从还原出来的会话日志读附件引用，把仍在回收站里的附件产物一并取回。
-  const scan = await attachmentsOf(dir)
-  const restoredAttachmentIds = new Set()
-  const missingAttachments = []
-  if (scan.ok) {
-    for (const id of scan.ids) {
-      let foundAny = false
-      for (const target of attachmentCandidatePaths(id)) {
-        if (existsSync(target)) {
-          foundAny = true
-          continue
-        }
-        const match = matchBinItem(bin.items, target, dirname(target))
-        if (restoreBlockReason(match) !== null) continue
-        const result = await binCall('restore', { name: basename(target), location: dirname(target) })
-        if (result && result.ok === true && existsSync(target)) {
-          restored.push(target)
-          foundAny = true
-          restoredAttachmentIds.add(id)
-        }
-      }
-      if (!foundAny) missingAttachments.push(id)
-    }
-  } else {
-    warnings.push('没能扫描会话日志，未尝试找回附件：' + String(scan.reason || '未知原因'))
-  }
-
-  // 从会话日志头拿 cwd，尝试挂回它原来所属的工作区。
-  let reattached = false
-  let attachError = null
-  const cwd = await readSessionCwd(dir)
-  if (cwd === null) {
-    attachError = '会话日志里没有可用的工作区路径'
-  } else {
-    const registry = registryOf(ctx)
-    let ws = null
-    try {
-      if (registry && typeof registry.resolveByPath === 'function') ws = await registry.resolveByPath(cwd)
-    } catch {
-      ws = null
-    }
-    if (!ws && registry && typeof registry.list === 'function') {
-      try {
-        const lower = cwd.toLowerCase()
-        ws = registry.list().find((candidate) => String(candidate.path || '').toLowerCase() === lower)
-      } catch {
-        ws = null
-      }
-    }
-    if (ws && typeof ws.attachSession === 'function') {
-      try {
-        await ws.attachSession(sid)
-        reattached = true
-      } catch (error) {
-        attachError = String((error && error.message) || error)
-      }
-    } else {
-      attachError = '找不到 cwd 对应的工作区'
-    }
-  }
-
-  return {
-    ok: true,
-    sessionId: sid,
+  const plan = {
+    version: RECORD_VERSION,
+    kind: 'discover',
+    sid,
     title,
     dir,
-    restored,
-    restoredAttachments: restoredAttachmentIds.size,
-    missingAttachments: missingAttachments.slice(0, 50),
-    missingAttachmentCount: missingAttachments.length,
-    warnings,
-    reattached,
-    attachError,
+    key: binItemKey(item),
+    createdAt: Date.now(),
   }
+  try {
+    await writeRestorePlan(plan)
+  } catch (error) {
+    return { ok: false, code: 'RESTORE_PLAN_FAILED', error: '没能保存找回计划，未做任何移动：' + String((error && error.message) || error) }
+  }
+  return continueBinRestorePlan(ctx, plan, bin)
 }
 
 /**
@@ -2494,32 +2708,18 @@ async function reattachRestoredRecord(ctx, record) {
  * @param {Array<Record<string, any>>} binItems
  */
 async function adoptManuallyRestoredRecord(ctx, record, binItems) {
-  const allowed = managedRoots()
-  let restoredMissing = 0
-  const missingFiles = []
-  for (const path of record.movedFiles) {
-    if (typeof path !== 'string' || existsSync(path)) continue
-    if (!allowed.some((root) => isInside(root, path))) {
-      missingFiles.push(basename(path))
-      continue
-    }
-    const parent = await fsp.realpath(dirname(path)).catch(() => dirname(path))
-    const match = matchBinItem(binItems, path, parent)
-    if (restoreBlockReason(match) !== null) {
-      missingFiles.push(basename(path))
-      continue
-    }
-    const result = await binCall('restore', { name: basename(path), location: parent })
-    if (result && result.ok === true && existsSync(path)) restoredMissing += 1
-    else missingFiles.push(basename(path))
-  }
-  const attach = await reattachRestoredRecord(ctx, record)
+  // 用户已经手动还原了会话目录：按“继续恢复”处理，只补缺失文件并挂回工作区，
+  // 不再尝试把这些文件退回回收站。先保存进度，崩溃后下次启动继续。
+  const active = { ...record, restoreInProgress: true }
   try {
-    await archiveRecord(record)
-  } catch {
-    // 归档失败最多让记录多显示一次，不影响已还原的文件
+    await writeRecord(active)
+  } catch (error) {
+    const reason = '没能记录恢复进度：' + String((error && error.message) || error)
+    const entry = restoreBlockedEntry(record.sid, record.title, [{ path: record.dir, name: basename(record.dir), reason }])
+    setRestoreBlockedEntry(record.sid, entry)
+    return { ok: false, code: 'RESTORE_JOURNAL_FAILED', error: reason, failures: [{ path: record.dir, reason }], restoreBlocked: [entry] }
   }
-  return { restoredMissing, missingFiles, ...attach }
+  return continueRecordRestore(ctx, active, binItems ? { ok: true, items: binItems } : undefined)
 }
 
 /**
@@ -2551,10 +2751,19 @@ async function syncRecordsWithWindows(ctx) {
       try {
         adopted = await adoptManuallyRestoredRecord(ctx, record, bin.items)
       } catch (error) {
-        adopted = { error: String((error && error.message) || error) }
-        try { await archiveRecord(record) } catch { /* ignore */ }
+        const reason = '自动收尾（继续恢复）出错：' + String((error && error.message) || error)
+        const entry = restoreBlockedEntry(record.sid, record.title, [{
+          path: record.dir, name: basename(record.dir), reason,
+        }])
+        setRestoreBlockedEntry(record.sid, entry)
+        adopted = { ok: false, error: reason, restoreBlocked: [entry] }
       }
       manualRestored.push({ sid: record.sid, title: record.title, ...adopted })
+      if (!adopted || adopted.ok !== true) {
+        // 恢复未完成：记录要留在列表里，直到文件补齐或用户手动处理。
+        const latest = await readRecord(record.sid)
+        if (latest) kept.push(latest)
+      }
       continue
     }
     const parent = await fsp.realpath(dirname(record.dir)).catch(() => dirname(record.dir))
@@ -2776,11 +2985,18 @@ async function sweepExpired(ctx) {
   let settled = 0
 
   for (const record of due) {
-    // 会话目录自己回来了（用户手动还原过），就没必要再保留记录，但也不该
-    // 把记录扔进回收站去占地方 —— 直接归档到本地即可。
+    // 会话目录自己回来了（用户手动还原过）：说明用户有恢复意图，
+    // 继续把缺的索引/附件补齐并挂回工作区，而不是把记录直接归档。
     if (existsSync(record.dir)) {
       if (ctx) {
-        try { await reattachRestoredRecord(ctx, record) } catch { /* 归档仍然要做 */ }
+        try {
+          const resumed = await adoptManuallyRestoredRecord(ctx, record)
+          details.push({ sid: record.sid, action: resumed.ok ? 'restore-completed' : 'restore-incomplete' })
+          if (resumed.ok) settled += 1
+        } catch {
+          // 出错时保留记录；syncRecordsWithWindows 的恢复未完成弹窗会说明原因
+        }
+        continue
       }
       await archiveRecord(record)
       details.push({ sid: record.sid, action: 'kept', reason: '目录已经回到原位，记录转为本地归档' })
@@ -3412,6 +3628,7 @@ export function apply(ctx) {
   binSyncSnapshot = null
   binRelevantNames = null
   binTitleCache.clear()
+  restoreBlocked = []
   // 插件卸载时关掉后台扫描线程，避免遗留线程。
   ctx.effect(() => () => stopScanWorker(), 'dsh-recycle-center: scan worker')
   // 先把数据目录定下来，再创建状态目录——否则可能建到错误的 home 下。
@@ -3422,7 +3639,7 @@ export function apply(ctx) {
     .then(() => fsp.mkdir(pendingDir(), { recursive: true }))
     // 界面起来之后异步补完上一次中断的删除；没有清单时只做一次 readdir。
     .then(() => recoverInterrupted(ctx, ctx?.logger))
-    // 再把上次中断的恢复回滚掉，保留删除记录，让用户可重试。
+    // 再继续上次没完成的恢复（只向前补文件，缺失时弹窗提示）。
     .then(() => recoverInterruptedRestores(ctx, ctx?.logger))
     .catch(() => {})
 
@@ -3556,6 +3773,7 @@ export function apply(ctx) {
           binRemoved: Array.isArray(sync.binRemoved) ? sync.binRemoved.length : 0,
         }
         : { ok: false, error: '同步失败', manualRestored: 0, binRemoved: 0 },
+      restoreBlocked,
     })
   })
 
@@ -3584,6 +3802,7 @@ export function apply(ctx) {
     if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
     const body = await readJsonBody(req)
     const result = await withMutationLock(() => restoreBinSession(ctx, String(body.sessionId || ''), body.key))
+    if (!result.ok) result.restoreBlocked = restoreBlocked
     sendJson(res, result.ok ? 200 : 400, result)
   })
 
@@ -3598,6 +3817,7 @@ export function apply(ctx) {
     if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
     const body = await readJsonBody(req)
     const result = await withMutationLock(() => restoreSession(ctx, String(body.sessionId || '')))
+    if (!result.ok) result.restoreBlocked = restoreBlocked
     sendJson(res, result.ok ? 200 : 400, result)
   })
 
@@ -3613,7 +3833,12 @@ export function apply(ctx) {
   // 先等补完任务结束再回，避免界面抢在补完之前拿到 null。
   mount('/recovery', async (req, res) => {
     await recoveryDone.catch(() => {})
-    sendJson(res, 200, { ok: true, recovery: lastRecovery, blocked: recoveryBlocked })
+    sendJson(res, 200, {
+      ok: true,
+      recovery: lastRecovery,
+      blocked: recoveryBlocked.map((entry) => ({ ...entry, kind: 'delete' })),
+      restoreBlocked,
+    })
   })
 
   mount('/recovery/ack', async (req, res) => {
@@ -3641,7 +3866,7 @@ export function apply(ctx) {
       await finalizeManifest(ctx, entry.sid, manifest, filterManifestPaths(manifest.paths), ctx?.logger)
     }
     recoveryBlocked = still
-    sendJson(res, 200, { ok: true, blocked: recoveryBlocked })
+    sendJson(res, 200, { ok: true, blocked: recoveryBlocked.map((entry) => ({ ...entry, kind: 'delete' })) })
   })
 
   // 用户点「忽略」：放弃这次删除，清单按临时文件删掉。
@@ -3650,6 +3875,13 @@ export function apply(ctx) {
     for (const entry of recoveryBlocked) await disposeManifest(entry.sid)
     recoveryBlocked = []
     sendJson(res, 200, { ok: true })
+  })
+
+  // 用户在“恢复未完成”弹窗里点重试：再尝试补完所有带恢复标记的记录/找回计划。
+  mount('/recovery/restore-retry', async (req, res) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    const result = await withMutationLock(() => recoverInterruptedRestores(ctx, ctx?.logger))
+    sendJson(res, 200, { ok: true, restoreBlocked, completed: result.count })
   })
 
   // 手动释放：把某个会话从宿主内存里摘掉。
@@ -3752,6 +3984,7 @@ export const internals = {
   rememberBinRelevantNames,
   rememberBinSync,
   setBinGatewayForTests,
+  getRestoreBlocked: () => restoreBlocked,
   getBinSyncDebug: () => ({
     version: binWatchVersion,
     snapshot: binSyncSnapshot,

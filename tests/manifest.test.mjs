@@ -1,3 +1,4 @@
+import { testTempDir } from './temp.mjs'
 /**
  * 待办清单与启动补完。
  *
@@ -10,7 +11,7 @@ import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, existsSync } from '
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const home = mkdtempSync(join(tmpdir(), 'dsh-recyclebin-manifest-'))
+const home = testTempDir('dsh-recyclebin-manifest-')
 process.env.DSH_HOME = home
 const { internals } = await import('../index.js')
 

@@ -1,3 +1,4 @@
+import { testTempDir } from './temp.mjs'
 /**
  * 删除记录的读写与兼容。
  *
@@ -10,7 +11,7 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const home = mkdtempSync(join(tmpdir(), 'dsh-recyclebin-record-'))
+const home = testTempDir('dsh-recyclebin-record-')
 process.env.DSH_HOME = home
 const { internals } = await import('../index.js')
 

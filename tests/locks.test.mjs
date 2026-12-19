@@ -1,3 +1,4 @@
+import { testTempDir } from './temp.mjs'
 /**
  * 会话锁名单的持久化与切换。
  * 不涉及真实删除，只验证名单读写和安全 id 过滤。
@@ -8,7 +9,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const home = mkdtempSync(join(tmpdir(), 'dsh-recyclebin-locks-'))
+const home = testTempDir('dsh-recyclebin-locks-')
 process.env.DSH_HOME = home
 const { internals } = await import('../index.js')
 

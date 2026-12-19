@@ -1,3 +1,4 @@
+import { testTempDir } from './temp.mjs'
 /**
  * 恢复前预检与归档 / 置顶状态。
  *
@@ -9,7 +10,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-const home = mkdtempSync(join(tmpdir(), 'dsh-recyclebin-restore-'))
+const home = testTempDir('dsh-recyclebin-restore-')
 process.env.DSH_HOME = home
 const { internals } = await import('../index.js')
 
@@ -140,7 +141,7 @@ test('workspaceFlagsOf / clear / restore：归档与置顶状态可读、可清�
   assert.ok(state.pinned.includes('session-flag-b'))
 })
 
-test('恢复中的记录会被拒绝再次恢复，并可由启动收尾清除标记', async () => {
+test('恢复中的记录会继续补完；缺文件时保留标记并给出弹窗条目', async () => {
   const sid = 'session-restore-journal'
   const dir = join(home, 'sessions', '--p--', sid)
   const record = makeRecord(sid, dir, [dir])
@@ -149,11 +150,13 @@ test('恢复中的记录会被拒绝再次恢复，并可由启动收尾清除�
 
   const refused = await internals.restoreSession(ctx, sid)
   assert.equal(refused.ok, false)
-  assert.equal(refused.code, 'RESTORE_IN_PROGRESS')
+  assert.equal(refused.code, 'RESTORE_INCOMPLETE')
   assert.equal((await internals.readRecord(sid)).restoreInProgress, true)
+  assert.ok(internals.getRestoreBlocked().some((entry) => entry.sid === sid))
 
   const recovered = await internals.recoverInterruptedRestores(null)
-  assert.equal(recovered.count, 1)
+  assert.equal(recovered.count, 0)
   const read = await internals.readRecord(sid)
-  assert.equal(read.restoreInProgress, false)
+  assert.equal(read.restoreInProgress, true)
+  assert.ok(recovered.blocked.some((entry) => entry.sid === sid))
 })

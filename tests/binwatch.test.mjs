@@ -1,3 +1,4 @@
+import { testTempDir } from './temp.mjs'
 /**
  * 回收站同步缓存与监听过滤辅助函数的纯逻辑测试。
  * 不触碰真实 Windows 回收站。
@@ -8,7 +9,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-recycle-binwatch-'))
+process.env.DSH_HOME = testTempDir('dsh-recycle-binwatch-')
 const { internals } = await import('../index.js')
 
 const item = (physical) => ({ physical })

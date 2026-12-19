@@ -1,3 +1,4 @@
+import { testTempDir } from './temp.mjs'
 /**
  * 用“假回收站”测试不需要碰真实 Windows 回收站的逻辑。
  * 只替换插件调用回收站的那一层；记录文件仍在临时 DSH_HOME 里真实读写。
@@ -8,7 +9,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const home = mkdtempSync(join(tmpdir(), 'dsh-recycle-fakebin-'))
+const home = testTempDir('dsh-recycle-fakebin-')
 process.env.DSH_HOME = home
 const { internals } = await import('../index.js')
 
@@ -85,7 +86,7 @@ test('假回收站：条目还在时保留记录，条目被移走后归档记�
 
 test('假回收站：没有记录的会话目录会出现在发现列表，标题从回收站缓存读取', async () => {
   const sid = 'session-fakebin-b'
-  const cacheDir = mkdtempSync(join(tmpdir(), 'dsh-recycle-fakebin-cache-'))
+  const cacheDir = testTempDir('dsh-recycle-fakebin-cache-')
   const physical = join(cacheDir, 'projection.json')
   writeFileSync(physical, JSON.stringify({
     version: 1,
