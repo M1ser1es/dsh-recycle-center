@@ -5,6 +5,13 @@
 - 次版本：新增功能
 - 修订号：修 bug、改文案
 
+## [未发布]
+
+### 许可证
+- 从 MIT 切换为 MITNC-1.0（MIT + NO CLAUDE License，来源：
+  https://github.com/the-shop/mitnc）。该许可证保留 MIT 式许可，但不向 Anthropic, PBC
+  及其关联方授予任何权利；属于 source-available，不是 OSI 开源许可证。
+
 ## [0.6.1] - 2026-12-20
 
 ### 界面

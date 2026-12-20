@@ -337,7 +337,9 @@ npm run test:integration
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。
+MITNC-1.0（MIT + NO CLAUDE License），见 [LICENSE](LICENSE) 和
+[the-shop/mitnc](https://github.com/the-shop/mitnc)。该许可证采用 MIT 式条款，
+但不向 Anthropic, PBC 及其关联方授予任何权利；它属于 source-available，不是 OSI 开源许可证。
 
 ## 已知边界
 
