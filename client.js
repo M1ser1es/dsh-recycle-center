@@ -523,7 +523,7 @@ window.__ModuleLoader__.load({
           .then((payload) => {
             if (Array.isArray(payload.lockedSessionIds)) locksStore.open(payload.lockedSessionIds)
             showToast(payload.locked
-              ? '已锁定：这个会话现在不能在回收站插件里删除'
+              ? '会话已锁定，现在无法被删除'
               : '已解除锁定')
           })
           .catch((reason) => showToast('锁定操作失败：' + String(reason.message || reason)))
