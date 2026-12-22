@@ -3860,7 +3860,7 @@ export function apply(ctx) {
     sendJson(res, 200, {
       ok: true,
       plugin: name,
-      version: '0.6.2',
+      version: '0.6.3',
       home,
       homeResolved: resolvedHome !== null,
       homeHasSessions: existsSync(join(home, 'sessions')),
