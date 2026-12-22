@@ -584,13 +584,13 @@ window.__ModuleLoader__.load({
       }, [ref])
     }
 
-    function DeleteDialog({ purgeStore }) {
+    function DeleteDialog({ purgeStore, getUiWorkspace }) {
       const request = React.useSyncExternalStore(purgeStore.subscribe, purgeStore.getSnapshot)
       if (request === null) return null
-      return h(DialogBody, { key: request.sessionId, request, purgeStore })
+      return h(DialogBody, { key: request.sessionId, request, purgeStore, getUiWorkspace })
     }
 
-    function DialogBody({ request, purgeStore }) {
+    function DialogBody({ request, purgeStore, getUiWorkspace }) {
       const [info, setInfo] = React.useState(null)
       const [error, setError] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
@@ -613,7 +613,19 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError(null)
         callHost('/delete', { sessionId: request.sessionId, title: request.title, confirm: true })
-          .then((payload) => setDone(payload))
+          .then((payload) => {
+            // 删除成功后像 Codex 一样离开已删会话，打开它原工作区的新会话空白页。
+            // startSession 会复用该工作区已经存在的空白会话；失败时不影响删除结果。
+            try {
+              const uiWorkspace = typeof getUiWorkspace === 'function' ? getUiWorkspace() : null
+              if (uiWorkspace && typeof uiWorkspace.startSession === 'function') {
+                uiWorkspace.startSession(payload.workspaceId || (info && info.workspaceId) || undefined)
+              }
+            } catch {
+              // 服务不可用或导航失败时保留成功结果，用户仍可手动点「新会话」。
+            }
+            setDone(payload)
+          })
           .catch((reason) => {
           const payload = reason && reason.payload ? reason.payload : null
           setError(payload && payload.rollback
@@ -1607,6 +1619,13 @@ window.__ModuleLoader__.load({
       const recoveryStore = createStore()
       const locksStore = createStore()
       const slots = ctx.slots
+      const getUiWorkspace = () => {
+        try {
+          return typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined
+        } catch {
+          return undefined
+        }
+      }
 
       // 左侧边栏的一项：图标 + 标题，和「插件」「自动化任务」同级。
       // order 15 让它排在「自动化任务」（10）之后、「更多」溢出菜单之前。
@@ -1643,7 +1662,7 @@ window.__ModuleLoader__.load({
       slots.inject('shell.overlay', () => slots.register({
         name: 'shell.overlay',
         id: 'recyclebin-dialog',
-        inject: () => ({ purgeStore }),
+        inject: () => ({ purgeStore, getUiWorkspace }),
       }, DeleteDialog))
 
       slots.inject('shell.overlay', () => slots.register({
