@@ -54,3 +54,22 @@ test('显式传入的白名单优先于环境变量', () => {
   assert.equal(isAllowedHost('only-me.lan', 'only-me.lan'), true)
   assert.equal(isAllowedHost('only-me.lan', 'someone-else.lan'), false)
 })
+
+test('publicAnalyzeView：公开响应保留 exclusiveCount，隐藏附件摘要数组', () => {
+  const view = internals.publicAnalyzeView({
+    ok: true,
+    exclusiveIds: ['id-a', 'id-b'],
+    attachmentIds: ['id-a', 'id-b'],
+    exclusiveCount: 1,
+    exclusiveBytes: 123,
+    keptShared: [{ id: 'id-a', sessions: ['session-other'] }],
+  })
+  assert.equal(view.exclusiveCount, 1)
+  assert.equal(view.exclusiveBytes, 123)
+  assert.equal('exclusiveIds' in view, false)
+  assert.equal('attachmentIds' in view, false)
+
+  // 旧 analyze 结果没有 exclusiveCount 时，从数组推导给公开层。
+  const legacy = internals.publicAnalyzeView({ exclusiveIds: ['id-a'], exclusiveBytes: 5 })
+  assert.equal(legacy.exclusiveCount, 1)
+})

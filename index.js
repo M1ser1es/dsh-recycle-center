@@ -1463,7 +1463,24 @@ async function analyze(ctx, sid) {
     attachmentCount: attachments.ids.length,
     attachmentIds: attachments.ids,
     exclusiveIds,
+    exclusiveCount: exclusiveIds.length,
     keptShared: keptDetails,
+  }
+}
+
+/**
+ * 删除确认框用的公开响应：隐藏附件摘要数组，只保留计数和大小等展示信息。
+ * @param {Record<string, any>} info analyze 的结果
+ */
+function publicAnalyzeView(info) {
+  const { attachmentIds, exclusiveIds, ...visible } = info
+  void attachmentIds
+  void exclusiveIds
+  return {
+    ...visible,
+    exclusiveCount: typeof info.exclusiveCount === 'number'
+      ? info.exclusiveCount
+      : (Array.isArray(exclusiveIds) ? exclusiveIds.length : 0),
   }
 }
 
@@ -3935,10 +3952,7 @@ export function apply(ctx) {
     const info = await analyze(ctx, String(body.sessionId || ''))
     // 摘要列表只在宿主内部用于算归属，不发给页面；
     // keptShared 保留（只含 id 与会话 id），页面要展示「哪些被保留了」。
-    const { attachmentIds, exclusiveIds, ...visible } = info
-    void attachmentIds
-    void exclusiveIds
-    sendJson(res, 200, visible)
+    sendJson(res, 200, publicAnalyzeView(info))
   })
 
   mount('/delete', async (req, res) => {
@@ -4141,6 +4155,7 @@ export const internals = {
   listRecords,
   openAttachmentStore,
   probeHome,
+  publicAnalyzeView,
   readRecord,
   reattachRestoredRecord,
   releaseLiveSession,

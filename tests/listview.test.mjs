@@ -22,7 +22,7 @@ const plugin = spec.factory((id) => {
 const helpers = plugin.__test
 assert.ok(helpers, '测试开关打开时应暴露纯函数')
 
-const { nameInitial, sortEntries, buildGroups, dateGroupLabel, sizeGroupLabel, matchesSearch } = helpers
+const { nameInitial, sortEntries, buildGroups, dateGroupLabel, sizeGroupLabel, matchesSearch, exclusiveAttachmentCount } = helpers
 
 test('nameInitial：英文首字母、汉字拼音首字母、数字归 #', () => {
   assert.equal(nameInitial('Apple'), 'A')
@@ -116,4 +116,12 @@ test('搜索：支持标题原文、会话 id、拼音首字母与完整拼音',
   assert.equal(matchesSearch(entry, '李'), false)
   assert.equal(matchesSearch({ sid: 'session-search-b', title: 'Hello' }, 'hel'), true)
   assert.equal(matchesSearch(entry, '   '), true)
+})
+
+test('删除确认框：公开响应只带 exclusiveCount 时也能正确显示独占附件数', () => {
+  assert.equal(exclusiveAttachmentCount({ exclusiveCount: 1, exclusiveBytes: 100 }), 1)
+  assert.equal(exclusiveAttachmentCount({ exclusiveCount: 0 }), 0)
+  // 兼容旧响应/旧测试里手工构造的数组。
+  assert.equal(exclusiveAttachmentCount({ exclusiveIds: ['a', 'b'] }), 2)
+  assert.equal(exclusiveAttachmentCount({}), 0)
 })

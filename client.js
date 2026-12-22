@@ -342,6 +342,15 @@ window.__ModuleLoader__.load({
       return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
     }
 
+    /** 删除确认框展示的独占附件数量：优先用后台返回的数字，兼容旧响应里的数组。 */
+    function exclusiveAttachmentCount(info) {
+      if (!info || typeof info !== 'object') return 0
+      if (typeof info.exclusiveCount === 'number' && Number.isFinite(info.exclusiveCount) && info.exclusiveCount >= 0) {
+        return info.exclusiveCount
+      }
+      return Array.isArray(info.exclusiveIds) ? info.exclusiveIds.length : 0
+    }
+
     function sortEntries(entries, sortKey, sortDir) {
       const list = Array.isArray(entries) ? entries.slice() : []
       const dir = sortDir === 'asc' ? 1 : -1
@@ -663,7 +672,7 @@ window.__ModuleLoader__.load({
           }
           const planKnown = info.attachmentPlanKnown !== false
           const kept = Array.isArray(info.keptShared) ? info.keptShared : []
-          const exclusiveCount = Array.isArray(info.exclusiveIds) ? info.exclusiveIds.length : 0
+          const exclusiveCount = exclusiveAttachmentCount(info)
           const moveRows = [
             h('li', { key: 'dir' },
               h('span', { className: 'dsb-plan-k' }, '会话目录：'),
@@ -1686,7 +1695,7 @@ window.__ModuleLoader__.load({
     const plugin = { name: NS, inject: ['slots'], apply }
     // 离线测试入口：仅在显式打开测试开关时暴露纯函数，正常加载不出现在导出里。
     if (typeof window !== 'undefined' && window.__DSH_RECYCLECENTER_TEST__) {
-      plugin.__test = { nameInitial, compareNames, sortEntries, buildGroups, dateGroupLabel, sizeGroupLabel, entryBytes, matchesSearch }
+      plugin.__test = { nameInitial, compareNames, sortEntries, buildGroups, dateGroupLabel, sizeGroupLabel, entryBytes, matchesSearch, exclusiveAttachmentCount }
     }
     return plugin
   },
