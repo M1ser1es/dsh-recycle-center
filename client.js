@@ -125,7 +125,7 @@ window.__ModuleLoader__.load({
       '.dsb-btn.danger{background:var(--dsw-alias-state-error-primary);color:#fff;border-color:transparent}',
       '.dsb-menu{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-state-error-primary);font:inherit;font-size:13px;text-align:left;cursor:pointer}',
       '.dsb-menu:hover{background:var(--dsw-alias-bg-layer-2)}',
-      '.dsb-page{max-width:820px;padding:24px 28px 40px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.6;overflow:auto;height:100%;box-sizing:border-box}',
+      '.dsb-page{width:100%;max-width:820px;margin:0 auto;padding:24px 28px 40px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.6;overflow:auto;height:100%;box-sizing:border-box}',
       '.dsb-page h1{margin:0 0 6px;font-size:20px;font-weight:600}',
       '.dsb-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 6px}',
       '.dsb-head h1{margin:0;font-size:20px;font-weight:600}',
